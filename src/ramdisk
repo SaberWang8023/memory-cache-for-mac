@@ -1,0 +1,171 @@
+#!/bin/zsh -f
+editor_path=$PATH
+lib=${0:A:h}
+source "$lib/common.zsh" || exit 1
+source "$lib/config.zsh" || exit 1
+source "$lib/disks.zsh" || exit 1
+
+usage() {
+  cat <<'HELP'
+用法
+  ramdisk config [--reset]               编辑或恢复配置
+  ramdisk validate                       检查配置
+  ramdisk status [tmpfs|apfs]            查看运行状态
+  ramdisk start [tmpfs|apfs]             启动已启用的内存盘
+  ramdisk stop [tmpfs|apfs] [--yes]      卸载内存盘，丢弃数据
+  ramdisk restart [tmpfs|apfs] [--yes]   重建内存盘，丢弃数据
+HELP
+}
+
+digest() { openssl dgst -sha256 < "$1"; }
+
+save_config() {
+  local original=$1 candidate backup=$config.bak
+  admin && lock_manager && protected "$config" || return 1
+  [[ -n $original && $(digest "$config") == "$original" ]] ||
+    { fail '配置已被其他进程修改，请重新编辑'; return 1; }
+  candidate=$(mktemp "$base/.config.XXXXXXXX") || return 1
+  cleanup_files+=("$candidate")
+  cat > "$candidate" && parse_config "$candidate" || return 1
+  if ! parse_config "$config" no >/dev/null 2>&1; then backup=$config.invalid; fi
+  atomic_copy "$config" "$backup" && atomic_copy "$candidate" "$config" || return 1
+  print -r -- "配置已保存，原文件备份到 $backup。下次创建时生效。"
+}
+
+edit_config() {
+  local original temp editor=${EDITOR:-nano}
+  local -a args
+  protected "$config" || return 1
+  temp=$(mktemp -d) || return 1
+  local candidate=$temp/config.json
+  {
+    (umask 077; cat "$config" > "$candidate") && original=$(digest "$candidate") || return 1
+    if [[ $1 == --reset ]]; then
+      confirm '将备份原配置并恢复默认配置。' && default_config > "$candidate" || return 1
+    else
+      if admin; then fail '请以目标用户身份编辑配置，保存时会请求 sudo'; return 1; fi
+      args=("${(@Q)${(z)editor}}")
+      while true; do
+        # 只有普通用户的编辑器使用登录环境中的搜索路径。
+        (( $#args )) && PATH="$editor_path" "$args[@]" "$candidate" ||
+          { fail '编辑器退出异常，配置未修改'; return 1; }
+        if parse_config "$candidate"; then break; fi
+        confirm '是否继续编辑？' || return 1
+      done
+    fi
+    if cmp -s "$config" "$candidate"; then print '配置未修改'; return 0; fi
+    if admin; then
+      save_config "$original" < "$candidate"
+    else
+      sudo "$base/ramdisk" _save "$original" < "$candidate"
+    fi
+  } always {
+    [[ ! -f $candidate ]] || unlink "$candidate"
+    rmdir "$temp" 2>/dev/null || true
+  }
+}
+
+show_status() {
+  local name=$1 current=未运行 enabled=已禁用
+  if [[ -n $live[$name] ]]; then current="运行中 $actual[$name] MiB $live[$name]"; fi
+  if [[ $cfg[$name.enabled] == true ]]; then enabled=已启用; fi
+  print -r -- "$name $current，配置$enabled $cfg[$name.mib] MiB $cfg[$name.path]"
+}
+
+manage() {
+  local action=$1 target=$2 yes=$3 name check=yes dest
+  local -a selected=($backends) stopping=() starting=() failures=() paths=()
+  local -i total=0
+  [[ -z $target ]] || selected=("$target")
+  if [[ $action == (stop|status) ]]; then check=no; fi
+  lock_manager && load_config "$check" && read_boot || return 1
+  if [[ $action == _auto ]]; then
+    [[ $cfg[$target.enabled] == true && $cfg[$target.autoStart] == true ]] || return 0
+    action=start
+  elif [[ $action == start && -n $target && $cfg[$target.enabled] != true ]]; then
+    fail "$target 已禁用"; return 1
+  fi
+
+  # 先按旧记录核实身份和实际占用，再计算本次要停止和创建的盘。
+  for name in $backends; do
+    if [[ $check == no && -n $target && $name != $target ]]; then continue; fi
+    read_state "$name" || { fail "无法核实 $name 运行状态"; return 1; }
+    (( total += actual[$name] ))
+  done
+  for name in $selected; do
+    if [[ $action == status ]]; then show_status "$name"; continue; fi
+    dest=$cfg[$name.path]
+    if [[ $action != stop && $cfg[$name.enabled] == true ]]; then
+      if [[ $action == start && -n $live[$name] ]]; then
+        log info "$name 已在运行 $live[$name]，如需应用配置请使用 restart"
+        continue
+      fi
+      if [[ $live[$name] != "$dest" ]] && ! available "$dest"; then
+        failures+=("$name")
+        continue
+      fi
+      starting+=("$name")
+      (( total += cfg[$name.mib] ))
+    fi
+    if [[ $action == (restart|stop) && -n $live[$name] ]]; then
+      stopping+=("$name")
+      paths+=("$live[$name]")
+      (( total -= actual[$name] ))
+    fi
+  done
+  if (( $#starting )); then check_capacity "$total" || return 1; fi
+  if (( $#stopping )) && [[ $yes != yes ]]; then
+    confirm "即将卸载 ${(j:、:)paths}，盘内全部数据将永久丢失。" || return 1
+  fi
+  for name in $stopping; do
+    if ! stop_disk "$name"; then
+      failures+=("$name")
+      log error "$name 无法卸载，保留原盘"
+    fi
+  done
+  for name in $starting; do
+    (( ! ${failures[(I)$name]} )) || continue
+    # 卸载部分失败时仍需计入未释放的容量。
+    if ! check_capacity $(( actual[tmpfs] + actual[apfs] + cfg[$name.mib] )) ||
+       ! start_disk "$name"; then
+      failures+=("$name")
+      log error "$name 启动失败"
+    fi
+  done
+  (( ! $#failures )) || fail "以下后端执行失败 ${(j:、:)failures}"
+}
+
+main() {
+  local action=${1:-help} target='' yes=no arg
+  case $action in
+    help|-h|--help) usage; return ;;
+    config|_save|validate|start|stop|restart|status|_auto) ;;
+    *) usage >&2; return 1 ;;
+  esac
+  protected "$base" && read_owner || return 1
+  shift
+  case $action in
+    config)
+      (( $# == 0 )) || [[ $# == 1 && $1 == --reset ]] || { usage >&2; return 1; }
+      edit_config "${1:-}" ;;
+    _save) (( $# == 1 )) && save_config "$1" ;;
+    validate) (( $# == 0 )) && load_config && print '配置有效' ;;
+    *)
+      for arg in "$@"; do
+        case $arg in
+          apfs|tmpfs) [[ -z $target ]] || { usage >&2; return 1; }; target=$arg ;;
+          --yes) [[ $yes == no && $action == (stop|restart) ]] || { usage >&2; return 1; }; yes=yes ;;
+          *) usage >&2; return 1 ;;
+        esac
+      done
+      [[ $action != _auto || -n $target ]] || return 1
+      if [[ $action != status && $target != apfs ]] && ! admin; then
+        [[ $action != _auto ]] || { fail 'tmpfs 自动启动需要系统服务'; return 1; }
+        sudo "$base/ramdisk" "$action" "$@"
+        return
+      fi
+      manage "$action" "$target" "$yes" ;;
+  esac
+}
+
+main "$@"

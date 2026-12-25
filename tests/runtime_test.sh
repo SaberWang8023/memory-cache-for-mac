@@ -1,265 +1,138 @@
 #!/bin/sh
-
-set -eu
-
-ROOT=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
-TMPFS_SCRIPT="$ROOT/src/create_tmpfs_cache.sh"
-APFS_SCRIPT="$ROOT/src/create_apfs_cache.sh"
-
-fail() {
-  echo "FAIL: $*" >&2
-  exit 1
-}
-
-assert_not_contains() {
-  file=$1
-  unexpected=$2
-  if grep -Fq "$unexpected" "$file"; then
-    fail "unexpected '$unexpected' in $file"
-  fi
-}
-
-make_home() {
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/memory-cache-runtime.XXXXXX")
-  mkdir -p "$tmp/home"
-  printf '%s\n' "$tmp/home"
-}
-
-make_tmpfs_runtime() {
-  dest=$1
-  cache_size=$2
-  target_user=$3
-  target_home=$4
-  {
-    sed -n '1p' "$TMPFS_SCRIPT"
-    printf '\n'
-    printf '%s\n' "MEMORY_CACHE_INSTALLED='1'"
-    printf '%s\n' "CACHE_SIZE='$cache_size'"
-    printf '%s\n' "TARGET_USER='$target_user'"
-    printf '%s\n' "TARGET_HOME='$target_home'"
-    printf '\n'
-    sed '1d;/^MEMORY_CACHE_INSTALLED=0$/d' "$TMPFS_SCRIPT"
-  } > "$dest"
-  chmod 755 "$dest"
-}
-
-make_apfs_runtime() {
-  dest=$1
-  cache_size=$2
-  {
-    sed -n '1p' "$APFS_SCRIPT"
-    printf '\n'
-    printf '%s\n' "MEMORY_CACHE_INSTALLED='1'"
-    printf '%s\n' "CACHE_SIZE='$cache_size'"
-    printf '\n'
-    sed '1d;/^MEMORY_CACHE_INSTALLED=0$/d' "$APFS_SCRIPT"
-  } > "$dest"
-  chmod 755 "$dest"
-}
-
-assert_not_contains "$TMPFS_SCRIPT" "hdiutil"
-assert_not_contains "$TMPFS_SCRIPT" "diskutil"
-assert_not_contains "$TMPFS_SCRIPT" "APFS_MOUNT_PATH"
-assert_not_contains "$APFS_SCRIPT" "mount_tmpfs"
-assert_not_contains "$APFS_SCRIPT" "TMPFS_MOUNT_PATH"
-assert_not_contains "$APFS_SCRIPT" "TARGET_HOME"
-assert_not_contains "$APFS_SCRIPT" "TARGET_USER"
-
-HOME_DIR=$(make_home)
-if CACHE_SIZE=1g TARGET_USER=saber TARGET_HOME="$HOME_DIR" HOME="$HOME_DIR" "$TMPFS_SCRIPT" >/tmp/memory-cache-runtime-tmpfs-source.out 2>&1; then
-  fail "source tmpfs runtime unexpectedly succeeded"
-fi
-grep -Fq "Missing installed constant: MEMORY_CACHE_INSTALLED" /tmp/memory-cache-runtime-tmpfs-source.out || fail "tmpfs source marker error not found"
-
-HOME_DIR=$(make_home)
-if CACHE_SIZE=1g HOME="$HOME_DIR" "$APFS_SCRIPT" >/tmp/memory-cache-runtime-apfs-source.out 2>&1; then
-  fail "source apfs runtime unexpectedly succeeded"
-fi
-grep -Fq "Missing installed constant: MEMORY_CACHE_INSTALLED" /tmp/memory-cache-runtime-apfs-source.out || fail "apfs source marker error not found"
-
-HOME_DIR=$(make_home)
-mkdir -p "$HOME_DIR/tmpfs"
-echo "keep me" > "$HOME_DIR/tmpfs/existing.txt"
-RUNTIME="$HOME_DIR/create_tmpfs_cache.sh"
-make_tmpfs_runtime "$RUNTIME" 1g saber "$HOME_DIR"
-if HOME="$HOME_DIR" "$RUNTIME" >/tmp/memory-cache-runtime-nonempty.out 2>&1; then
-  fail "non-empty ordinary tmpfs path unexpectedly succeeded"
-fi
-grep -Fq "Refusing to mount over non-empty directory" /tmp/memory-cache-runtime-nonempty.out || fail "non-empty directory error not found"
-
-HOME_DIR=$(make_home)
-RUNTIME="$HOME_DIR/create_tmpfs_cache.sh"
-make_tmpfs_runtime "$RUNTIME" 1g saber "$HOME_DIR"
-CHOWN_LOG="$HOME_DIR/chown.log"
-MOUNT_LOG="$HOME_DIR/mount.log"
-
-STUB_DIR="$HOME_DIR/bin-stubs-chown"
-mkdir -p "$STUB_DIR"
-cat > "$STUB_DIR/mount_tmpfs" <<EOF_STUB
-#!/bin/sh
-printf '%s\n' "\$*" >> "$MOUNT_LOG"
-exit 0
-EOF_STUB
-chmod 755 "$STUB_DIR/mount_tmpfs"
-
-cat > "$STUB_DIR/chown" <<EOF_STUB
-#!/bin/sh
-printf '%s\n' "\$*" >> "$CHOWN_LOG"
-exit 0
-EOF_STUB
-chmod 755 "$STUB_DIR/chown"
-
-cat > "$STUB_DIR/mount" <<'EOF_STUB'
-#!/bin/sh
-echo "/dev/disk0s1 on /"
-EOF_STUB
-chmod 755 "$STUB_DIR/mount"
-
-if ! HOME="$HOME_DIR" \
-  MEMORY_CACHE_TEST_COMMANDS=1 \
-  MOUNT_TMPFS_CMD="$STUB_DIR/mount_tmpfs" \
-  CHOWN_CMD="$STUB_DIR/chown" \
-  MOUNT_CMD="$STUB_DIR/mount" \
-  "$RUNTIME" >/tmp/memory-cache-runtime-chown-after-mount.out 2>&1; then
-  fail "tmpfs mount with chown unexpectedly failed"
-fi
-[ -d "$HOME_DIR/tmpfs/Downloads" ] || fail "Downloads dir missing after tmpfs mount"
-[ -d "$HOME_DIR/tmpfs/Cache/Chrome" ] || fail "Cache/Chrome dir missing after tmpfs mount"
-[ -d "$HOME_DIR/tmpfs/Cache/Music" ] || fail "Cache/Music dir missing after tmpfs mount"
-grep -Fq "saber $HOME_DIR/tmpfs" "$CHOWN_LOG" || fail "tmpfs root ownership was not fixed after mount"
-grep -Fq "saber $HOME_DIR/tmpfs/Downloads" "$CHOWN_LOG" || fail "Downloads ownership was not fixed after mount"
-grep -Fq "saber $HOME_DIR/tmpfs/Cache/Chrome" "$CHOWN_LOG" || fail "Cache/Chrome ownership was not fixed after mount"
-grep -Fq "saber $HOME_DIR/tmpfs/Cache/Music" "$CHOWN_LOG" || fail "Cache/Music ownership was not fixed after mount"
-
-HOME_DIR=$(make_home)
-RUNTIME="$HOME_DIR/create_tmpfs_cache.sh"
-make_tmpfs_runtime "$RUNTIME" 1g saber "$HOME_DIR"
-CHOWN_LOG="$HOME_DIR/chown-mounted.log"
-
-STUB_DIR="$HOME_DIR/bin-stubs-mounted"
-mkdir -p "$STUB_DIR"
-cat > "$STUB_DIR/chown" <<EOF_STUB
-#!/bin/sh
-printf '%s\n' "\$*" >> "$CHOWN_LOG"
-exit 0
-EOF_STUB
-chmod 755 "$STUB_DIR/chown"
-
-cat > "$STUB_DIR/mount" <<EOF_STUB
-#!/bin/sh
-echo "tmpfs on $HOME_DIR/tmpfs (tmpfs, local)"
-EOF_STUB
-chmod 755 "$STUB_DIR/mount"
-
-if ! HOME="$HOME_DIR" \
-  MEMORY_CACHE_TEST_COMMANDS=1 \
-  CHOWN_CMD="$STUB_DIR/chown" \
-  MOUNT_CMD="$STUB_DIR/mount" \
-  "$RUNTIME" >/tmp/memory-cache-runtime-chown-mounted.out 2>&1; then
-  fail "already-mounted tmpfs ownership fix unexpectedly failed"
-fi
-[ -d "$HOME_DIR/tmpfs/Downloads" ] || fail "Downloads dir missing for already-mounted tmpfs"
-[ -d "$HOME_DIR/tmpfs/Cache/Chrome" ] || fail "Cache/Chrome dir missing for already-mounted tmpfs"
-[ -d "$HOME_DIR/tmpfs/Cache/Music" ] || fail "Cache/Music dir missing for already-mounted tmpfs"
-grep -Fq "saber $HOME_DIR/tmpfs" "$CHOWN_LOG" || fail "tmpfs root ownership was not fixed for already-mounted tmpfs"
-grep -Fq "saber $HOME_DIR/tmpfs/Downloads" "$CHOWN_LOG" || fail "Downloads ownership was not fixed for already-mounted tmpfs"
-grep -Fq "saber $HOME_DIR/tmpfs/Cache/Chrome" "$CHOWN_LOG" || fail "Cache/Chrome ownership was not fixed for already-mounted tmpfs"
-grep -Fq "saber $HOME_DIR/tmpfs/Cache/Music" "$CHOWN_LOG" || fail "Cache/Music ownership was not fixed for already-mounted tmpfs"
-
-HOME_DIR=$(make_home)
-RUNTIME="$HOME_DIR/create_apfs_cache.sh"
-make_apfs_runtime "$RUNTIME" 1g
-STUB_DIR="$HOME_DIR/bin-stubs-apfs-missing-mount"
-mkdir -p "$STUB_DIR"
-DETACH_LOG="$HOME_DIR/detach.log"
-APFS_TEST_MOUNT_PATH="$HOME_DIR/apfs-mount"
-
-cat > "$STUB_DIR/hdiutil" <<EOF_STUB
-#!/bin/sh
-if [ "\$1" = "attach" ]; then
-  echo "/dev/disk9"
-  exit 0
-fi
-if [ "\$1" = "detach" ]; then
-  printf '%s\n' "\$*" >> "$DETACH_LOG"
-  exit 0
-fi
-echo "unexpected hdiutil args: \$*" >&2
-exit 1
-EOF_STUB
-chmod 755 "$STUB_DIR/hdiutil"
-
-cat > "$STUB_DIR/diskutil" <<'EOF_STUB'
-#!/bin/sh
-exit 0
-EOF_STUB
-chmod 755 "$STUB_DIR/diskutil"
-
-cat > "$STUB_DIR/mount" <<'EOF_STUB'
-#!/bin/sh
-echo "/dev/disk0s1 on /"
-EOF_STUB
-chmod 755 "$STUB_DIR/mount"
-
-if HOME="$HOME_DIR" \
-  MEMORY_CACHE_TEST_COMMANDS=1 \
-  MEMORY_CACHE_TEST_APFS_MOUNT_PATH="$APFS_TEST_MOUNT_PATH" \
-  HDIUTIL_CMD="$STUB_DIR/hdiutil" \
-  DISKUTIL_CMD="$STUB_DIR/diskutil" \
-  MOUNT_CMD="$STUB_DIR/mount" \
-  "$RUNTIME" >/tmp/memory-cache-runtime-apfs-missing-mount.out 2>&1; then
-  fail "apfs mountpoint-missing scenario unexpectedly succeeded"
-fi
-grep -Fq "APFS volume was not mounted at $APFS_TEST_MOUNT_PATH" /tmp/memory-cache-runtime-apfs-missing-mount.out || fail "missing APFS mount failure error"
-grep -Fq "detach /dev/disk9" "$DETACH_LOG" || fail "APFS failure did not detach ramdisk"
-
-HOME_DIR=$(make_home)
-RUNTIME="$HOME_DIR/create_apfs_cache.sh"
-make_apfs_runtime "$RUNTIME" 1g
-STUB_DIR="$HOME_DIR/bin-stubs-apfs-hook-guard"
-mkdir -p "$STUB_DIR"
-APFS_TEST_MOUNT_PATH="$HOME_DIR/should-not-be-used"
-
-cat > "$STUB_DIR/hdiutil" <<EOF_STUB
-#!/bin/sh
-if [ "\$1" = "attach" ]; then
-  echo "/dev/disk10"
-  exit 0
-fi
-if [ "\$1" = "detach" ]; then
-  printf '%s\n' "\$*" >> "$DETACH_LOG"
-  exit 0
-fi
-echo "unexpected hdiutil args: \$*" >&2
-exit 1
-EOF_STUB
-chmod 755 "$STUB_DIR/hdiutil"
-
-cat > "$STUB_DIR/diskutil" <<'EOF_STUB'
-#!/bin/sh
-exit 0
-EOF_STUB
-chmod 755 "$STUB_DIR/diskutil"
-
-cat > "$STUB_DIR/mount" <<EOF_STUB
-#!/bin/sh
-echo "/dev/disk9s1 on $APFS_TEST_MOUNT_PATH (apfs, local)"
-EOF_STUB
-chmod 755 "$STUB_DIR/mount"
-
-if HOME="$HOME_DIR" \
-  MEMORY_CACHE_TEST_COMMANDS=1 \
-  MEMORY_CACHE_TEST_APFS_MOUNT_PATH="$APFS_TEST_MOUNT_PATH" \
-  HDIUTIL_CMD="$STUB_DIR/hdiutil" \
-  DISKUTIL_CMD="$STUB_DIR/diskutil" \
-  MOUNT_CMD="$STUB_DIR/mount" \
-  "$RUNTIME" >/tmp/memory-cache-runtime-apfs-hook-enabled.out 2>&1; then
-  :
-else
-  fail "apfs mountpoint override in test mode unexpectedly failed"
+# 各阶段共用临时安装目录，单独执行时从隔离测试入口开始。
+if [ -z "${sandbox:-}" ] || [ ! -f "$sandbox/isolated-test" ]; then
+  exec /bin/sh "$(dirname "$0")/run.sh"
 fi
 
-grep -Fq 'if [ "${MEMORY_CACHE_TEST_COMMANDS:-0}" = "1" ] && [ -n "${MEMORY_CACHE_TEST_APFS_MOUNT_PATH:-}" ]; then' "$APFS_SCRIPT" || fail "APFS mount path hook lost its test-mode guard"
-grep -Fq 'APFS_MOUNT_PATH=$MEMORY_CACHE_TEST_APFS_MOUNT_PATH' "$APFS_SCRIPT" || fail "APFS mount path hook assignment missing"
+# 手动启动要保留原始目录名，不能执行配置内容。
+configure '{"tmpfs":{"autoStart":false,"directories":["中文 名称/子目录","Cache/*","a; echo b","$(echo BAD)","A\"B"]}}'
+ok "$cmd" _auto apfs
+test_admin=yes ok "$cmd" _auto tmpfs
+reject test -e "$sandbox/tmpfs"
+reject "$cmd" start apfs
+ok "$cmd" start
+for dir in '中文 名称/子目录' 'Cache/*' 'a; echo b' '$(echo BAD)' 'A"B' '.metadata_never_index'; do
+  ok test -e "$tmp/$dir"
+done
+contains '-i -s 512m' "$sandbox/creation"
+ok "$cmd" start
+ok test "$(wc -l < "$sandbox/creation" | tr -d ' ')" = 1
+reject remove_app
+contains 'ramdisk stop'
+reject "$cmd" stop <<< no
+ok test -f "$sandbox/tmpfs"
 
-echo "runtime tests passed"
+# 新配置有错或目标目录有数据时保留旧盘。
+configure '{"apfs":{"size":"typo"}}'
+reject "$cmd" restart --yes
+contains 'apfs.size'
+configure '{"tmpfs":{"mountPoint":"~/busy"}}'
+mkdir "$home/busy"
+print '保留' > "$home/busy/keep"
+reject "$cmd" restart --yes
+contains '保留' "$home/busy/keep"
+ok test -f "$sandbox/tmpfs"
+ln -s "$sandbox/Volumes" "$home/escape"
+configure '{"tmpfs":{"mountPoint":"~/escape/test"}}'
+reject "$cmd" validate
+reject "$cmd" restart --yes
+reject test -d "$sandbox/Volumes/test"
+ok test -f "$sandbox/tmpfs"
+configure '{"tmpfs":{"mountPoint":"~/工作/测试 盘","directories":[],"excludeFromSpotlight":false}}'
+ok "$cmd" restart --yes
+ok test -d "$home/工作/测试 盘"
+ok test -z "$(ls -A "$home/工作/测试 盘")"
+ok "$cmd" stop --yes
+
+# 路径相同也不接管外部挂载。
+configure '{}'
+print -r -- "$tmp" > "$sandbox/tmpfs"
+reject "$cmd" start
+ok "$cmd" stop --yes
+ok test -f "$sandbox/tmpfs"
+unlink "$sandbox/tmpfs"
+test_admin=yes ok "$cmd" _auto tmpfs
+ok test -d "$tmp/Cache/Chrome"
+export test_boot=boot2
+ok "$cmd" stop --yes
+ok test -f "$sandbox/tmpfs"
+reject "$cmd" start
+unset test_boot
+cp "$base/tmpfs.state" "$sandbox/saved-state"
+sed -i '' '5s/.*/other/' "$base/tmpfs.state"
+reject "$cmd" stop --yes
+ok test -f "$sandbox/tmpfs"
+cp "$sandbox/saved-state" "$base/tmpfs.state"
+ok "$cmd" stop --yes
+
+# 双后端、单盘改名及设备归属。
+configure '{"apfs":{"enabled":true}}'
+ok "$cmd" start
+contains 'ram://1048576' "$sandbox/hdi"
+ok test -d "$apfs/Cache/Music"
+ok test -d "$tmp/Downloads"
+configure '{"tmpfs":{"enabled":false},"apfs":{"enabled":true,"volumeName":"我的 缓存","size":"1g","directories":[],"excludeFromSpotlight":false}}'
+ok "$cmd" status apfs
+contains "$apfs"
+contains '我的 缓存'
+reject "$cmd" restart apfs <<< no
+ok "$cmd" restart apfs --yes
+contains 'detach /dev/disk42' "$sandbox/hdi"
+contains 'ram://2097152' "$sandbox/hdi"
+ok test -f "$sandbox/tmpfs"
+reject test -d "$apfs"
+ok test -d "$sandbox/Volumes/我的 缓存"
+ok test -z "$(ls -A "$sandbox/Volumes/我的 缓存")"
+: > "$sandbox/foreign"
+reject "$cmd" stop apfs --yes
+contains '拒绝分离'
+ok test -f "$sandbox/apfs"
+unlink "$sandbox/foreign"
+: > "$sandbox/replaced"
+reject "$cmd" stop apfs --yes
+contains '挂载身份已变化'
+ok test -f "$sandbox/apfs"
+unlink "$sandbox/replaced"
+: > "$sandbox/busy"
+reject "$cmd" restart --yes
+ok test -f "$sandbox/apfs"
+ok test -f "$sandbox/tmpfs"
+unlink "$sandbox/busy"
+configure '{"tmpfs":{"enabled":false}}'
+ok "$cmd" restart --yes
+reject test -f "$sandbox/apfs"
+reject test -f "$sandbox/tmpfs"
+
+# 运行中的旧盘必须计入单盘重建预算，超限时不能先卸载。
+configure '{"apfs":{"enabled":true,"size":"6G"}}'
+ok "$cmd" start
+configure '{"tmpfs":{"size":"4G"}}'
+reject "$cmd" restart tmpfs --yes
+contains '50%'
+ok test -f "$sandbox/tmpfs"
+ok "$cmd" status tmpfs
+contains '运行中 512 MiB'
+ok "$cmd" stop --yes
+
+# 部分失败的清理和日志级别。
+configure '{"apfs":{"enabled":true}}'
+: > "$sandbox/no-partition"
+: > "$sandbox/hdi"
+reject "$cmd" start
+contains 'tmpfs 已启动'
+contains 'apfs 启动失败'
+contains 'detach /dev/disk42' "$sandbox/hdi"
+ok test -d "$tmp/Downloads"
+unlink "$sandbox/no-partition"
+: > "$sandbox/no-index"
+configure '{"logLevel":"warn"}'
+ok "$cmd" restart --yes
+contains '[warn]'
+[[ $(<"$sandbox/out") != *已启动* ]]
+configure '{"logLevel":"error"}'
+ok "$cmd" restart --yes
+[[ ! -s $sandbox/out ]]
+configure '{"logLevel":"debug"}'
+ok "$cmd" restart --yes
+contains '[debug]'
+unlink "$sandbox/no-index"

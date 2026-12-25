@@ -1,132 +1,121 @@
-# memory-cache-for-mac
+# ramdisk-for-mac
 
-一个用于 macOS 的易失性内存缓存安装脚本，会按照 backend 选择不同的 service mode，在登录后自动准备缓存目录或卷。
+在 macOS 上把一部分内存用作临时磁盘。编辑一份 JSON 就能调整容量、开关自动启动、指定挂载位置和要创建的目录。可同时使用 tmpfs 和 APFS。
 
-当前实现只有两种受支持的组合：
+**内存盘只适合可丢弃的数据。停止、重建、弹出或重启系统都可能让数据永久丢失。** 程序只创建空目录，不会迁移已有缓存、创建缓存软链接或修改应用设置。
 
-| Backend | Service mode | 默认挂载路径 | 安装权限 |
-| --- | --- | --- | --- |
-| `tmpfs` | `LaunchDaemon` | `~/tmpfs` | 需要 `sudo` |
-| `apfs` | `LaunchAgent` | `/Volumes/Ramdisk` | 当前用户即可安装 |
+## 快速开始
 
-不要把必须在注销、重启、卸载挂载点、eject 卷或重新安装后继续保留的数据放在这里。
-
-## 使用场景
-
-- 临时下载目录
-- 浏览器缓存
-- 音乐应用缓存
-- 构建缓存或其他可丢弃的 scratch 数据
-
-## Backend 与 service mode
-
-`tmpfs` backend 会安装为 `LaunchDaemon`。脚本和 `plist` 写入系统路径，运行时以 root 挂载 `tmpfs`，再把目录所有权修正给目标用户，所以安装时必须使用 `sudo`。
-
-`apfs` backend 会安装为 `LaunchAgent`。脚本和 `plist` 只写入当前用户目录，挂载点固定为 `/Volumes/<APFS_DISK_NAME>`，默认就是 `/Volumes/Ramdisk`。
-
-安装脚本不会在 backend 之间静默回退。如果选定的 backend 无法工作，运行时会直接报错退出。
-
-`tmpfs` 和 `apfs` 可以同时安装。默认安装仍只安装推荐 backend；如果想同时使用两者，可以分别执行：
+适用于 macOS 12 及以上。下载或克隆仓库后即可直接安装，无需编译或安装额外依赖。入口使用 `/bin/sh`，核心脚本使用系统自带的 `/bin/zsh` 和 `plutil`。请用要管理内存盘的账户执行安装。
 
 ```sh
-sudo ./install.sh --backend tmpfs
-./install.sh --backend apfs
+sudo ./install.sh
+ramdisk status
+ramdisk config
+ramdisk validate
 ```
 
-重复安装同一个 backend 会覆盖该 backend 的脚本和 plist，但不会删除另一个 backend，也不会自动重建已经挂载的 tmpfs 或 APFS ramdisk。修改 `--size` 后，如果对应 backend 已经挂载，需要手动清理挂载点并重启 service 才会立即使用新容量。
+例如，要创建一块 2 GiB 的 tmpfs 盘，预建两个缓存目录，可以把配置文件的**全部内容**改成下面这样。
 
-## 容量建议
+```json
+{
+  "tmpfs": {
+    "enabled": true,
+    "size": "2G",
+    "directories": ["浏览器缓存", "Build Cache"]
+  },
+  "apfs": { "enabled": false }
+}
+```
 
-安装器会根据物理内存给出默认容量建议：
+保存后下次建盘自动生效。需要立即应用时，先保存盘内有用的文件，再执行以下命令。
 
-| 物理内存 | 推荐容量 |
+```sh
+ramdisk restart
+ramdisk status
+```
+
+安装时会同时注册两个服务，由 launchd 异步启动符合条件的后端。首次安装优先启用 tmpfs，系统没有 `mount_tmpfs` 时只启用 APFS。重复安装保留原配置和运行中的盘，不会接管其他用户的安装或外部挂载。项目不迁移旧版服务，首次使用新版前请先处理旧服务和同名挂载。
+
+## 配置文件
+
+系统配置文件为 `/Library/Application Support/Ramdisk/config.json`，由 root 持有，普通用户可读。推荐直接运行 `ramdisk config`，编辑器以普通用户身份打开临时副本，优先使用 `$EDITOR`，默认使用 `nano`。保存时会校验配置并通过 `sudo` 写入。配置有误时可以继续编辑，原文件保持不变。如果编辑期间其他进程已修改正式文件，保存会中止。
+
+以下是系统支持 tmpfs 时的完整默认配置。字段可以省略，省略的字段按默认值补齐。数组会整体替换默认列表。
+
+```json
+{
+  "tmpfs": {
+    "enabled": true,
+    "autoStart": true,
+    "size": "auto",
+    "mountPoint": "~/tmpfs",
+    "excludeFromSpotlight": true,
+    "directories": ["Downloads", "Cache/Chrome", "Cache/Music"]
+  },
+  "apfs": {
+    "enabled": false,
+    "autoStart": true,
+    "size": "auto",
+    "volumeName": "Ramdisk",
+    "excludeFromSpotlight": true,
+    "directories": ["Downloads", "Cache/Chrome", "Cache/Music"]
+  },
+  "logLevel": "info"
+}
+```
+
+| 字段 | 含义 |
 | --- | --- |
-| `<= 16 GB` | `512m` |
-| `> 16 GB` 且 `<= 48 GB` | `1g` |
-| `> 48 GB` | `2g` |
+| `enabled` | 允许启动该后端。两个都可以关闭。关闭后不会立刻卸载运行中的盘。 |
+| `autoStart` | 启用时，tmpfs 随系统启动，APFS 随目标用户登录启动。设为 `false` 后仍能手动启动。 |
+| `size` | `auto` 或正整数加 `M`、`G`，单位不区分大小写。例 `512M`、`2g`。 |
+| `directories` | 每项是一条相对于盘根目录的路径，支持中文、空格和多级目录。缺失的父目录也会创建。`[]` 表示不预建缓存目录。 |
+| `tmpfs.mountPoint` | 目标用户家目录下的子目录，使用 `~/缓存盘` 或该用户家目录下的绝对路径。 |
+| `apfs.volumeName` | 单个卷名，挂载到 `/Volumes/<卷名>`。 |
+| `excludeFromSpotlight` | 尝试写入 `.metadata_never_index` 并关闭索引。权限不足或系统不支持时记录警告，保留内存盘。 |
+| `logLevel` | 依次为 `error`、`warn`、`info`、`debug`，每一档都包含前面的级别。 |
 
-这只是默认值。你可以在安装时改成别的容量。
+两个后端的 `auto` 各自按物理内存计算。物理内存不超过 16 GiB 时使用 512 MiB，超过 16 GiB 且不超过 48 GiB 时使用 1 GiB，超过 48 GiB 时使用 2 GiB。**已启用的容量合计不得超过物理内存的 50%**。单独重建还会计算另一块运行中内存盘的实际创建容量。tmpfs 的容量表示上限，APFS 的容量表示设备大小，格式化后可用空间略小。
 
-## 安装
+未知或重复字段、类型错误、非法容量和路径会报错。挂载点不能覆盖已有挂载或非空目录。路径中禁止 `..`、空路径段、控制字符和冒号，操作时拒绝符号链接。管理命令保存前将上一份有效配置备份到 `config.json.bak`。若原文件已经损坏，会另存为 `config.json.invalid`，保留之前的有效备份。
 
-交互式安装：
+## 日常管理
 
-```sh
-./install.sh
-```
+| 命令 | 作用 |
+| --- | --- |
+| `ramdisk config` | 编辑并保存配置 |
+| `ramdisk config --reset` | 确认后备份并恢复默认值，不重建盘 |
+| `ramdisk validate` | 校验配置，实际挂载前会再次检查目标位置 |
+| `ramdisk status` | 对照当前运行路径、创建容量和配置值 |
+| `ramdisk start` | 创建已启用的盘，保留已经运行的盘 |
+| `ramdisk stop` | 卸载受管理的盘，包括后来被禁用的盘 |
+| `ramdisk restart` | 按新配置重建已启用的盘，卸载已禁用的盘 |
 
-非交互示例：
+`status`、`start`、`stop`、`restart` 可追加 `tmpfs` 或 `apfs` 指定后端。例如 `ramdisk restart apfs` 只重建 APFS。涉及 tmpfs 的管理操作会按需请求 `sudo`。APFS 建盘和目录创建以目标用户身份执行。
 
-```sh
-sudo ./install.sh --backend tmpfs
-./install.sh --backend apfs
-./install.sh --size 1g
-sudo ./install.sh --backend tmpfs --size 512m
-```
+运行中的盘在停止或重建前需要输入 `yes`。脚本可以用 `--yes` 跳过确认，例如 `ramdisk stop tmpfs --yes`。**确认只授权卸载，程序不会强制弹出忙碌的盘，也无法恢复已卸载的数据。** 重建前先校验配置。执行中某个后端失败时，保留其他成功的盘，输出错误并返回非零退出码。
 
-### `tmpfs` 安装产物
+运行记录与配置分开保存。改名后仍按旧路径、启动会话和挂载标识核实原盘。APFS 还会检查卷 UUID、底层设备和 RAM 映像。无法核实时拒绝卸载。若用户在程序外只卸载了 APFS 卷，底层设备可能仍然存在，请先核对设备或在保存数据后重启系统。
 
-```text
-/usr/local/libexec/create_tmpfs_cache.sh
-/Library/LaunchDaemons/com.local.memory-cache.plist
-/Library/Logs/memory-cache.log
-/Library/Logs/memory-cache.err.log
-```
+## 安装位置和排查
 
-挂载点默认位于目标用户的 `~/tmpfs`。
-
-### `apfs` 安装产物
-
-```text
-~/.local/bin/create_apfs_cache.sh
-~/Library/LaunchAgents/com.local.memory-cache.plist
-~/Library/Logs/memory-cache.log
-~/Library/Logs/memory-cache.err.log
-```
-
-挂载点默认位于 `/Volumes/Ramdisk`。
-
-### 默认缓存目录
-
-无论使用哪种 backend，挂载成功后都会在缓存根目录下创建：
-
-```text
-Downloads
-Cache/Chrome
-Cache/Music
-```
-
-## 修改容量
-
-容量在安装时写入已安装的运行脚本。后续如需修改容量，请重新运行安装命令：
-
-```sh
-./install.sh --backend apfs --size 1g
-sudo ./install.sh --backend tmpfs --size 512m
-```
-
-挂载路径和默认缓存目录固定；当前版本不支持通过配置文件修改。
+- 命令入口为 `/usr/local/bin/ramdisk`，程序、配置及状态位于 `/Library/Application Support/Ramdisk/`。
+- 系统服务位于 `/Library/LaunchDaemons/com.local.ramdisk.plist`，日志位于 `/Library/Logs/memory-cache.log` 和 `/Library/Logs/memory-cache.err.log`。
+- 用户服务位于 `~/Library/LaunchAgents/com.local.ramdisk.plist`，日志位于 `~/Library/Logs/memory-cache.log` 和 `~/Library/Logs/memory-cache.err.log`。
+- 手动运行时消息显示在终端。自动启动未成功时，先运行 `ramdisk validate`，再查看对应服务的错误日志。
 
 ## 卸载
 
-```sh
-./uninstall.sh --backend apfs
-sudo ./uninstall.sh --backend tmpfs
-sudo ./uninstall.sh --all
-```
-
-不带参数时，如果只发现一个 backend，会卸载该 backend；如果两个 backend 都存在，会要求明确指定 `--backend apfs`、`--backend tmpfs` 或 `--all`。
-
-`--all` 包含 tmpfs 时必须从一开始就使用 `sudo`。卸载会移除目标 backend 的安装文件和日志，但不会自动做下面这些事：
-
-- 不会自动卸载 `~/tmpfs`
-- 不会自动删除 `~/tmpfs` 目录
-- 不会自动 eject `/Volumes/<APFS_DISK_NAME>`
-- 不会自动删除 `/Volumes/<APFS_DISK_NAME>` 中原有内容
-
-需要时请手动清理：
+先保存要保留的数据。仍有受管理的盘在运行时，卸载程序会拒绝继续。
 
 ```sh
-sudo umount ~/tmpfs
-diskutil eject /Volumes/Ramdisk
+ramdisk stop
+sudo ./uninstall.sh
 ```
+
+默认移除命令、服务和日志，保留配置、备份及目标用户记录。要一并清除这些记录，可将最后一条命令换成 `sudo ./uninstall.sh --purge`。卸载程序不会递归删除挂载目录。
+
+## 开发验证
+
+在 macOS 上以普通用户执行 `./tests/run.sh`。测试使用系统自带的 Shell 和 `plutil`，在临时目录运行安装、配置、启停和卸载流程。只在临时副本中模拟挂载、提权、服务注册和索引操作，不修改系统服务或真实挂载。
