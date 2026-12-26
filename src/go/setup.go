@@ -11,7 +11,9 @@ import (
 	"syscall"
 )
 
-const setupUsage = "用法：sudo ./install.sh 或 sudo ./uninstall.sh [--purge]"
+const setupUsage = "用法：sudo ./install.sh go 或 sudo ./uninstall.sh [--purge]"
+
+var shellFiles = []string{"common.zsh", "config.zsh", "disks.zsh", "config.example.json"}
 
 func (a *app) setup(action string, args []string) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -147,7 +149,11 @@ func (a *app) install() error {
 	}
 	defer lock.Close()
 	if _, err = os.Lstat(a.configFile); os.IsNotExist(err) {
-		if err = atomicWrite(a.configFile, defaultJSON(a.hasTmpfs), 0644); err != nil {
+		template, err := a.defaultJSON()
+		if err != nil {
+			return err
+		}
+		if err = atomicWrite(a.configFile, template, 0644); err != nil {
 			return err
 		}
 	}
@@ -193,7 +199,13 @@ func (a *app) install() error {
 			return err
 		}
 	}
-	fmt.Printf("已安装，目标用户 %s，配置文件 %s\n", a.user, a.configFile)
+	// 替换命令和服务后，再清理旧实现的程序文件。配置和运行记录共用。
+	for _, file := range shellFiles {
+		if err = a.remove(false, filepath.Join(a.base, file)); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("已安装 Go 版，目标用户 %s，配置文件 %s\n", a.user, a.configFile)
 	fmt.Println("自动启动由 launchd 执行，运行 ramdisk status 查看挂载结果。")
 	return nil
 }
@@ -250,7 +262,7 @@ func (a *app) uninstall(purge bool) error {
 	if err := a.remove(false, a.commandFile); err != nil {
 		return err
 	}
-	for _, file := range []string{"ramdisk", "common.zsh", "config.zsh", "disks.zsh", "lock"} {
+	for _, file := range append([]string{"ramdisk", "lock"}, shellFiles...) {
 		if err := a.remove(false, filepath.Join(a.base, file)); err != nil {
 			return err
 		}

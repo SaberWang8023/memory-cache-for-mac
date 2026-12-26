@@ -13,6 +13,7 @@ import (
 )
 
 const usage = `用法
+  ramdisk --version                      查看当前实现
   ramdisk config [--reset]               编辑或恢复配置
   ramdisk validate                       检查配置
   ramdisk status [tmpfs|apfs]            查看运行状态
@@ -41,6 +42,10 @@ func confirm(input *bufio.Reader, message string) error {
 }
 
 func (a *app) cli(args []string) error {
+	if slices.Equal(args, []string{"--version"}) {
+		fmt.Println("ramdisk (go)")
+		return nil
+	}
 	if len(args) == 0 || slices.Contains([]string{"help", "--help", "-h"}, args[0]) {
 		fmt.Println(usage)
 		return nil

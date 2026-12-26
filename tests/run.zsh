@@ -11,14 +11,12 @@ config="$base/config.json"
 cmd="$sandbox/usr/local/bin/ramdisk"
 tmp="$home/tmpfs"
 apfs="$sandbox/Volumes/Ramdisk"
-mkdir -p "$home" "$sandbox/Volumes"
-go test -c -o "$sandbox/ramdisk-test" .
-cp tests/mock.zsh "$sandbox/mock.zsh"
-export RAMDISK_TEST_ROOT="$sandbox"
-export SUDO_USER=$(id -un) SUDO_UID=$EUID
+suite=$1
+source tests/prepare.zsh
 typeset -i passed=0
-setup_app() { test_admin=yes "$sandbox/ramdisk-test" _install "$@" }
-remove_app() { test_admin=yes "$sandbox/ramdisk-test" _uninstall "$@" }
+install_app() { test_admin=yes "$repo/install.sh" "$@" }
+setup_app() { install_app "$suite" "$@" }
+remove_app() { test_admin=yes "$repo/uninstall.sh" "$@" }
 ok() {
   if ! "$@" > "$sandbox/out" 2>&1; then
     cat "$sandbox/out" >&2
@@ -35,8 +33,12 @@ reject() {
 }
 contains() { grep -Fq -- "$1" "${2:-$sandbox/out}" || { cat "$sandbox/out"; print -ru2 -- "缺少 $1"; exit 1; }; (( ++passed )) }
 configure() { print -r -- "$1" > "$config" }
-source tests/install_test.sh
-source tests/config_test.sh
-source tests/runtime_test.sh
-source tests/uninstall_test.sh
-print -r -- "$passed 项检查通过"
+if [[ $suite == switch ]]; then
+  source tests/switch_test.zsh
+else
+  source tests/install_test.sh
+  source tests/config_test.sh
+  source tests/runtime_test.sh
+  source tests/uninstall_test.sh
+fi
+print -r -- "$suite 通过 $passed 项检查"

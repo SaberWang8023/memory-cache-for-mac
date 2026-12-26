@@ -100,7 +100,10 @@ func (a *app) edit(reset bool) error {
 		if err = confirm(in, "将备份原配置并恢复默认配置。"); err != nil {
 			return err
 		}
-		data = defaultJSON(a.hasTmpfs)
+		data, err = a.defaultJSON()
+		if err != nil {
+			return err
+		}
 	} else {
 		if a.admin {
 			return errors.New("请以目标用户身份编辑配置，保存时会请求 sudo")

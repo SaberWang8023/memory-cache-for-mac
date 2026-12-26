@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	defaults "github.com/SaberWang8023/ramdisk-for-mac/config"
 )
 
 const (
@@ -22,8 +23,7 @@ const (
 var backends = []string{tmpfs, apfs}
 var levels = map[string]int{"error": 0, "warn": 1, "info": 2, "debug": 3}
 
-//go:embed config.example.json
-var example []byte
+var example = defaults.Example
 
 type diskConfig struct {
 	Enabled              bool
@@ -43,13 +43,23 @@ type config struct {
 	limit    int64
 }
 
-func defaultJSON(hasTmpfs bool) []byte {
-	if hasTmpfs {
-		return example
+func (a *app) defaultJSON() ([]byte, error) {
+	if a.hasTmpfs {
+		return example, nil
 	}
-	// 模板同时供用户复制和程序初始化，只有默认启用的后端与机器有关。
-	data := bytes.Replace(example, []byte(`"enabled": false`), []byte(`"enabled": true`), 1)
-	return bytes.Replace(data, []byte(`"enabled": true`), []byte(`"enabled": false`), 1)
+	// 按后端名称修改开关，避免依赖共享模板的缩进和字段顺序。
+	var data map[string]any
+	if err := json.Unmarshal(example, &data); err != nil {
+		return nil, err
+	}
+	for _, name := range backends {
+		disk, ok := data[name].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("默认配置缺少 %s 对象", name)
+		}
+		disk["enabled"] = name == apfs
+	}
+	return json.MarshalIndent(data, "", "  ")
 }
 
 // 按原始键名读取对象，拒绝重复键、大小写变体、未知字段和 null。
@@ -190,7 +200,11 @@ func (c *config) capacity(mib int64) error {
 
 func (a *app) parse(data []byte, checkPaths bool) (*config, error) {
 	c := &config{disks: map[string]*diskConfig{tmpfs: {}, apfs: {}}}
-	if err := c.overlay(defaultJSON(a.hasTmpfs)); err != nil {
+	template, err := a.defaultJSON()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.overlay(template); err != nil {
 		return nil, err
 	}
 	if err := c.overlay(data); err != nil {
