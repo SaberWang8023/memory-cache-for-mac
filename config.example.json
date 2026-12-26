@@ -1,0 +1,19 @@
+{
+  "tmpfs": {
+    "enabled": true,
+    "autoStart": true,
+    "size": "auto",
+    "mountPoint": "~/tmpfs",
+    "excludeFromSpotlight": true,
+    "directories": ["Downloads", "Cache/Chrome", "Cache/Music"]
+  },
+  "apfs": {
+    "enabled": false,
+    "autoStart": true,
+    "size": "auto",
+    "volumeName": "Ramdisk",
+    "excludeFromSpotlight": true,
+    "directories": ["Downloads", "Cache/Chrome", "Cache/Music"]
+  },
+  "logLevel": "info"
+}

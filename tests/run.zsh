@@ -11,17 +11,14 @@ config="$base/config.json"
 cmd="$sandbox/usr/local/bin/ramdisk"
 tmp="$home/tmpfs"
 apfs="$sandbox/Volumes/Ramdisk"
-mkdir -p "$home" "$sandbox/Volumes" "$sandbox/repo/src"
-cp install.sh uninstall.sh "$sandbox/repo"
-cp src/*.zsh src/ramdisk "$sandbox/repo/src"
-# 使用真实脚本和系统 plutil，只在临时副本中替换权限及系统操作。
-sed "s|^root=''|root='$sandbox'|;s/details\\[uid\\] == 0/details[uid] == EUID/" src/common.zsh > "$sandbox/repo/src/common.zsh"
-cat tests/mock.zsh >> "$sandbox/repo/src/common.zsh"
-grep -Fq "root='$sandbox'" "$sandbox/repo/src/common.zsh"
+mkdir -p "$home" "$sandbox/Volumes"
+go test -c -o "$sandbox/ramdisk-test" .
+cp tests/mock.zsh "$sandbox/mock.zsh"
+export RAMDISK_TEST_ROOT="$sandbox"
 export SUDO_USER=$(id -un) SUDO_UID=$EUID
 typeset -i passed=0
-setup_app() { test_admin=yes "$sandbox/repo/install.sh" "$@" }
-remove_app() { test_admin=yes "$sandbox/repo/uninstall.sh" "$@" }
+setup_app() { test_admin=yes "$sandbox/ramdisk-test" _install "$@" }
+remove_app() { test_admin=yes "$sandbox/ramdisk-test" _uninstall "$@" }
 ok() {
   if ! "$@" > "$sandbox/out" 2>&1; then
     cat "$sandbox/out" >&2

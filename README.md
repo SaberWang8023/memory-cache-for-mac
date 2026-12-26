@@ -6,7 +6,9 @@
 
 ## 快速开始
 
-适用于 macOS 12 及以上。下载或克隆仓库后即可直接安装，无需编译或安装额外依赖。入口使用 `/bin/sh`，核心脚本使用系统自带的 `/bin/zsh` 和 `plutil`。请用要管理内存盘的账户执行安装。
+管理命令、配置解析、磁盘操作和服务管理均由 Go 实现。源码安装需要 Go 1.26 或更新版本。项目用 `mise.toml` 固定 Go 1.26.12，以保留 macOS 12 支持。使用 mise 时可在仓库目录运行 `mise install`，也可以直接使用已有的 Go 工具链。
+
+请用要管理内存盘的账户执行安装。安装脚本会以该普通用户的身份自动编译，再以管理员身份部署。无需手动编译，也无需下载第三方 Go 模块。安装后运行命令和自动启动都不依赖 Go 工具链。
 
 ```sh
 sudo ./install.sh
@@ -39,7 +41,7 @@ ramdisk status
 
 ## 配置文件
 
-系统配置文件为 `/Library/Application Support/Ramdisk/config.json`，由 root 持有，普通用户可读。推荐直接运行 `ramdisk config`，编辑器以普通用户身份打开临时副本，优先使用 `$EDITOR`，默认使用 `nano`。保存时会校验配置并通过 `sudo` 写入。配置有误时可以继续编辑，原文件保持不变。如果编辑期间其他进程已修改正式文件，保存会中止。
+系统配置文件为 `/Library/Application Support/Ramdisk/config.json`，由 root 持有，普通用户可读。仓库中的 [config.example.json](config.example.json) 是编译时嵌入的默认模板。推荐直接运行 `ramdisk config`，编辑器以普通用户身份打开临时副本，优先使用 `$EDITOR`，默认使用 `nano`。保存时会校验配置并通过 `sudo` 写入。配置有误时可以继续编辑，原文件保持不变。如果编辑期间其他进程已修改正式文件，保存会中止。
 
 以下是系统支持 tmpfs 时的完整默认配置。字段可以省略，省略的字段按默认值补齐。数组会整体替换默认列表。
 
@@ -118,4 +120,14 @@ sudo ./uninstall.sh
 
 ## 开发验证
 
-在 macOS 上以普通用户执行 `./tests/run.sh`。测试使用系统自带的 Shell 和 `plutil`，在临时目录运行安装、配置、启停和卸载流程。只在临时副本中模拟挂载、提权、服务注册和索引操作，不修改系统服务或真实挂载。
+在 macOS 上以普通用户执行以下命令。
+
+```sh
+go test ./...
+go vet ./...
+./tests/run.sh
+CGO_ENABLED=0 go build -trimpath -o ramdisk .
+./ramdisk --help
+```
+
+集成测试复用原有的 Shell 测试场景。测试专用的 Go 二进制在临时目录运行安装、配置、启停和卸载流程，模拟挂载、提权、服务注册和索引操作。正式构建不包含测试入口或模拟命令。构建产物的最低系统版本取决于 Go 工具链，发布前可用 `otool -l ./ramdisk` 检查 `LC_BUILD_VERSION`。
