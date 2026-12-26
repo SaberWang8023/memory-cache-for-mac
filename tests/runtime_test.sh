@@ -136,3 +136,66 @@ configure '{"logLevel":"debug"}'
 ok "$cmd" restart --yes
 contains '[debug]'
 unlink "$sandbox/no-index"
+
+# 初始化失败后只补齐目录，保留挂载和已写入的数据。
+ok "$cmd" stop --yes
+configure '{"apfs":{"enabled":true}}'
+: > "$sandbox/no-downloads"
+reject "$cmd" start
+for dir in "$tmp" "$apfs"; do
+  print -r -- 保留 > "$dir/文件"
+  reject test -d "$dir/Downloads"
+done
+reject "$cmd" start
+ok "$cmd" status
+contains '初始化未完成'
+unlink "$sandbox/no-downloads"
+configure '{"tmpfs":{"mountPoint":"~/新盘"},"apfs":{"enabled":true}}'
+reject "$cmd" start tmpfs
+reject test -e "$home/新盘"
+configure '{"apfs":{"enabled":true}}'
+ok "$cmd" start
+for dir in "$tmp" "$apfs"; do
+  contains 保留 "$dir/文件"
+  ok test -d "$dir/Downloads"
+  ok rmdir "$dir/Downloads"
+done
+ok "$cmd" start
+reject test -e "$tmp/Downloads"
+reject test -e "$apfs/Downloads"
+
+# stop 不依赖配置，但必须保留身份检查、确认和必要的提权。
+configure '{'
+: > "$sandbox/replaced"
+reject "$cmd" stop apfs --yes
+contains '挂载身份已变化'
+unlink "$sandbox/replaced"
+reject "$cmd" stop <<< no
+contains '操作已取消'
+: > "$sandbox/no-sudo"
+reject "$cmd" stop --yes
+contains '禁止提权'
+ok "$cmd" stop apfs --yes
+ok test -f "$sandbox/tmpfs"
+unlink "$sandbox/no-sudo"
+ok "$cmd" stop --yes
+reject test -f "$sandbox/tmpfs"
+
+# 只操作 APFS 时无需 sudo，已禁用但仍在运行的 tmpfs 需要提权才能停止。
+configure '{"tmpfs":{"enabled":false},"apfs":{"enabled":true}}'
+: > "$sandbox/no-sudo"
+ok "$cmd" start
+ok test -f "$sandbox/apfs"
+ok "$cmd" restart --yes
+ok "$cmd" stop --yes
+reject test -f "$sandbox/apfs"
+unlink "$sandbox/no-sudo"
+configure '{"logLevel":"debug"}'
+ok "$cmd" start
+configure '{"tmpfs":{"enabled":false},"apfs":{"enabled":true}}'
+: > "$sandbox/no-sudo"
+reject "$cmd" restart --yes
+contains '禁止提权'
+ok test -f "$sandbox/tmpfs"
+unlink "$sandbox/no-sudo"
+configure '{"logLevel":"debug"}'

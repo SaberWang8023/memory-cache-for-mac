@@ -6,8 +6,13 @@ dscl() { print -r -- "NFSHomeDirectory: $root/Users/测试 用户" }
 chown() { return 0 }
 sudo() {
   if [[ $1 == -n ]]; then shift 5; "$@"
+  elif [[ -f $root/no-sudo ]]; then print -u2 '禁止提权'; return 1
   else test_admin=yes "$@"
   fi
+}
+mkdir() {
+  if [[ -f $root/no-downloads && ${@[-1]} == */Downloads ]]; then return 1; fi
+  /bin/mkdir "$@"
 }
 sysctl() {
   if [[ $2 == hw.memsize ]]; then print "${test_mem:-17179869184}"
@@ -16,11 +21,17 @@ sysctl() {
 }
 launchctl() {
   print -r -- "$*" >> "$root/services"
-  if [[ $1 == print ]]; then
-    if [[ $2 == gui/<-> ]]; then [[ ! -f $root/offline ]]; else [[ -f $root/registered ]]; fi
-  else
-    : > "$root/registered"
-  fi
+  local scope=${2%%/*}
+  case $1 in
+    print)
+      if [[ $2 == gui/<-> ]]; then [[ ! -f $root/offline ]]; else [[ -f $root/registered-$scope ]]; fi ;;
+    bootout) unlink "$root/registered-$scope" ;;
+    bootstrap)
+      [[ -f $3 && ! -f $root/registered-$scope ]] || return 1
+      if [[ -f $root/fail-$scope ]]; then unlink "$root/fail-$scope"; return 1; fi
+      : > "$root/registered-$scope" ;;
+    *) return 1 ;;
+  esac
 }
 mount() {
   if [[ -f $root/tmpfs ]]; then print -r -- "tmpfs on $(<"$root/tmpfs") (tmpfs, local)"; fi

@@ -18,6 +18,7 @@ var positive = regexp.MustCompile(`^[1-9][0-9]*$`)
 type state struct {
 	dest, disk, identity string
 	mib                  int64
+	pending              bool
 }
 
 func (a *app) statePath(name string) string {
@@ -198,7 +199,8 @@ func (a *app) current(name string) (state, error) {
 		return empty, err
 	}
 	fields := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	if len(fields) != 5 {
+	pending := len(fields) == 6 && fields[5] == "pending"
+	if len(fields) != 5 && !pending {
 		return empty, fmt.Errorf("%s 运行记录损坏", name)
 	}
 	if fields[0] != a.boot {
@@ -228,7 +230,16 @@ func (a *app) current(name string) (state, error) {
 		return empty, fmt.Errorf("挂载身份已变化，拒绝操作 %s", dest)
 	}
 	mib, _ := strconv.ParseInt(size, 10, 64)
-	return state{dest, disk, id, mib}, nil
+	return state{dest, disk, id, mib, pending}, nil
+}
+
+// 已完成的盘沿用五行记录，只有初始化期间追加第六行。
+func (a *app) writeState(name string, s state) error {
+	data := fmt.Sprintf("%s\n%s\n%s\n%d\n%s\n", a.boot, s.dest, s.disk, s.mib, s.identity)
+	if s.pending {
+		data += "pending\n"
+	}
+	return a.writeFile(name == apfs, a.statePath(name), []byte(data))
 }
 
 func (a *app) ownDisk(s state) error {
@@ -334,9 +345,9 @@ func (a *app) startDisk(name string, d *diskConfig) (state, error) {
 		return empty, err
 	}
 	token, err := a.diskIdentity(name, d.dest, disk)
+	s := state{d.dest, disk, token, d.mib, true}
 	if err == nil {
-		data := fmt.Sprintf("%s\n%s\n%s\n%d\n%s\n", a.boot, d.dest, disk, d.mib, token)
-		err = a.writeFile(name == apfs, a.statePath(name), []byte(data))
+		err = a.writeState(name, s)
 	}
 	if err != nil {
 		var cleanup error
@@ -347,16 +358,28 @@ func (a *app) startDisk(name string, d *diskConfig) (state, error) {
 		}
 		return empty, errors.Join(fmt.Errorf("%s 无法确认或记录挂载 %s，%w", name, d.dest, err), cleanup)
 	}
-	s := state{d.dest, disk, token, d.mib}
+	err = a.finishDisk(name, d, s)
+	s.pending = err != nil
+	return s, err
+}
+
+func (a *app) finishDisk(name string, d *diskConfig, s state) error {
+	if d.dest != s.dest || d.mib != s.mib {
+		return errors.New("初始化未完成，路径或容量已变化，请恢复原配置或使用 restart")
+	}
 	found, err := a.current(name)
 	if err != nil || found != s {
-		return s, fmt.Errorf("无法核实新建内存盘 %s", d.dest)
+		return fmt.Errorf("无法核实内存盘 %s", d.dest)
 	}
 	if err = a.prepare(name, d, s); err != nil {
-		return s, err
+		return err
+	}
+	s.pending = false
+	if err = a.writeState(name, s); err != nil {
+		return err
 	}
 	a.log("info", "%s 已启动 %d MiB %s", name, d.mib, d.dest)
-	return s, nil
+	return nil
 }
 
 func (a *app) stopDisk(name string, previous state) error {

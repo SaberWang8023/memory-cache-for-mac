@@ -57,6 +57,12 @@ func systemCommand(name string, args ...string) *exec.Cmd {
 }
 
 func (a *app) run(asUser bool, input []byte, name string, args ...string) (string, error) {
+	out, err := a.output(asUser, input, name, args...)
+	return strings.TrimSuffix(string(out), "\n"), err
+}
+
+// 备份程序和服务定义时保留全部原始字节。
+func (a *app) output(asUser bool, input []byte, name string, args ...string) ([]byte, error) {
 	if asUser && a.admin {
 		args = append([]string{"-n", "-H", "-u", "#" + strconv.Itoa(a.uid), "--", name}, args...)
 		name = "sudo"
@@ -67,11 +73,11 @@ func (a *app) run(asUser bool, input []byte, name string, args ...string) (strin
 	if err != nil {
 		var ex *exec.ExitError
 		if errors.As(err, &ex) && len(ex.Stderr) > 0 {
-			return "", fmt.Errorf("%s 执行失败，%s", name, strings.TrimSpace(string(ex.Stderr)))
+			return nil, fmt.Errorf("%s 执行失败，%s", name, strings.TrimSpace(string(ex.Stderr)))
 		}
-		return "", fmt.Errorf("%s 执行失败，%w", name, err)
+		return nil, fmt.Errorf("%s 执行失败，%w", name, err)
 	}
-	return strings.TrimSuffix(string(out), "\n"), nil
+	return out, nil
 }
 
 func (a *app) system(name string, args ...string) (string, error) {

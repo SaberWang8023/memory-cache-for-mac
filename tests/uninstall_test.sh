@@ -15,5 +15,14 @@ reject test -e "$home/Library/LaunchAgents/com.local.ramdisk.plist"
 reject test -e "$sandbox/Library/LaunchDaemons/com.local.ramdisk.plist"
 ok setup_app
 contains debug "$config"
+for extra in "$base/user/.DS_Store" "$base/其他文件"; do
+  print -r -- 保留 > "$extra"
+  reject remove_app --purge
+  contains '保留归属'
+  contains 保留 "$extra"
+  ok test -f "$base/owner"
+  ok setup_app
+  unlink "$extra"
+done
 ok remove_app --purge
 reject test -d "$base"

@@ -1,5 +1,5 @@
 # 配置描述下一次创建的盘。运行记录只描述已经核实的挂载。
-typeset -A live actual device identity record
+typeset -A live actual device identity record pending
 boot_id=''
 
 read_boot() {
@@ -81,12 +81,14 @@ read_state() {
   live[$name]=''
   actual[$name]=0
   record[$name]=''
+  pending[$name]=no
   [[ -e $file || -L $file ]] || return 0
   [[ -f $file && ! -L $file ]] && sysopen -r -o nofollow,nonblock -u fd "$file" || return 1
   data=$(head -c 16385 <&$fd)
   exec {fd}<&-
   fields=("${(@f)data}")
-  (( $#fields == 5 )) || { fail "$name 运行记录损坏"; return 1; }
+  [[ $#fields == 5 || ( $#fields == 6 && $fields[6] == pending ) ]] ||
+    { fail "$name 运行记录损坏"; return 1; }
   [[ $fields[1] == "$boot_id" ]] || return 0
   dest=$fields[2] disk=$fields[3] mib=$fields[4] token=$fields[5]
   [[ $mib == [1-9][0-9]# && $#mib -le 15 ]] || return 1
@@ -113,13 +115,16 @@ read_state() {
   device[$name]=$disk
   identity[$name]=$token
   record[$name]=$data
+  if (( $#fields == 6 )); then pending[$name]=yes; fi
+  return 0
 }
 
 write_state() {
   local name=$1 disk=$2 token=$3 file=$state_file[$1] staged
   staged=$(on_backend "$name" mktemp "${file:h}/.state.XXXXXXXX") || return 1
   # APFS 状态文件始终由目标用户写入，root 不在用户可写目录中重定向输出。
-  if print -rl -- "$boot_id" "$cfg[$name.path]" "$disk" "$cfg[$name.mib]" "$token" |
+  # 已完成的盘沿用五行记录，只有初始化期间追加第六行。
+  if print -rl -- "$boot_id" "$cfg[$name.path]" "$disk" "$cfg[$name.mib]" "$token" "${@:4}" |
        on_backend "$name" tee "$staged" >/dev/null &&
        on_backend "$name" chmod 644 "$staged" &&
        on_backend "$name" mv -f "$staged" "$file"; then
@@ -166,7 +171,7 @@ start_disk() {
     fi
   fi
   if disk_identity "$name" "$dest" "$disk"; then token=$REPLY; fi
-  if [[ -z $token ]] || ! write_state "$name" "$disk" "$token"; then
+  if [[ -z $token ]] || ! write_state "$name" "$disk" "$token" pending; then
     if [[ $name == apfs ]]; then
       as_user hdiutil detach "$disk"
     elif [[ -n $token ]] && disk_identity tmpfs "$dest" - && [[ $REPLY == "$token" ]]; then
@@ -174,7 +179,17 @@ start_disk() {
     fi
     fail "$name 无法确认或记录挂载，请检查 $dest"; return 1
   fi
-  read_state "$name" && [[ $live[$name] == "$dest" ]] && prepare_disk "$name" || return 1
+  finish_disk "$name" "$disk" "$token"
+}
+
+finish_disk() {
+  local name=$1 dest=$cfg[$1.path] mib=$cfg[$1.mib]
+  read_state "$name" && [[ $pending[$name] == yes && $device[$name] == "$2" && $identity[$name] == "$3" ]] ||
+    { fail "无法核实内存盘 $dest"; return 1; }
+  if [[ $live[$name] != "$dest" || $actual[$name] != "$mib" ]]; then
+    fail '初始化未完成，路径或容量已变化，请恢复原配置或使用 restart'; return 1
+  fi
+  prepare_disk "$name" && write_state "$name" "$2" "$3" || return 1
   log info "$name 已启动 $mib MiB $dest"
 }
 

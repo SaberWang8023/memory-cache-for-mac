@@ -83,25 +83,28 @@ func (a *app) writeService(name string) error {
 	return a.writeFile(name == apfs, s.plist, []byte(xml+"\n"))
 }
 
-func (a *app) register(name string, load bool) error {
+func (a *app) unregister(name string) (bool, error) {
 	s := a.service(name)
-	// 图形会话尚未建立时，由 launchd 在下次登录时加载用户服务。
-	if name == apfs {
-		if _, err := a.system("launchctl", "print", s.domain); err != nil {
-			return nil
-		}
-	}
 	key := s.domain + "/" + label
-	if _, err := a.system("launchctl", "print", key); err == nil {
-		if _, err = a.system("launchctl", "bootout", key); err != nil {
-			return err
-		}
+	if _, err := a.system("launchctl", "print", key); err != nil {
+		return false, nil
 	}
-	if load {
-		_, err := a.system("launchctl", "bootstrap", s.domain, s.plist)
-		return err
+	_, err := a.system("launchctl", "bootout", key)
+	return err == nil, err
+}
+
+func (a *app) serviceOnline(name string) bool {
+	if name != apfs {
+		return true
 	}
-	return nil
+	_, err := a.system("launchctl", "print", a.service(name).domain)
+	return err == nil
+}
+
+func (a *app) bootstrap(name string) error {
+	s := a.service(name)
+	_, err := a.system("launchctl", "bootstrap", s.domain, s.plist)
+	return err
 }
 
 func (a *app) install() error {
@@ -181,6 +184,65 @@ func (a *app) install() error {
 	if err != nil {
 		return err
 	}
+	if err = a.deploy(binary); err != nil {
+		return err
+	}
+	fmt.Printf("已安装 Go 版，目标用户 %s，配置文件 %s\n", a.user, a.configFile)
+	fmt.Println("自动启动由 launchd 执行，运行 ramdisk status 查看挂载结果。")
+	return nil
+}
+
+// 持有管理锁时保存旧入口和服务定义。注册失败时先撤销新服务，
+// 恢复文件后再启动先前已加载的服务，不触碰配置和挂载记录。
+func (a *app) deploy(binary []byte) (err error) {
+	var restore []func() error
+	var stopped, started []string
+	defer func() {
+		if err == nil {
+			return
+		}
+		var rollback error
+		for _, name := range started {
+			_, e := a.unregister(name)
+			rollback = errors.Join(rollback, e)
+		}
+		for i := len(restore) - 1; i >= 0; i-- {
+			rollback = errors.Join(rollback, restore[i]())
+		}
+		for _, name := range stopped {
+			rollback = errors.Join(rollback, a.bootstrap(name))
+		}
+		if rollback != nil {
+			err = errors.Join(err, fmt.Errorf("未能完整恢复原安装，%w", rollback))
+		}
+	}()
+	backup := func(path string, user bool) error {
+		info, e := os.Lstat(path)
+		if os.IsNotExist(e) {
+			restore = append(restore, func() error { return a.remove(user, path) })
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("拒绝替换非普通文件 %s", path)
+		}
+		data, e := a.output(user, nil, "cat", path)
+		if e != nil {
+			return e
+		}
+		restore = append(restore, func() error {
+			if user {
+				return a.writeFile(true, path, data)
+			}
+			return atomicWrite(path, data, info.Mode().Perm())
+		})
+		return nil
+	}
+	if err = backup(a.executable(), false); err != nil {
+		return err
+	}
 	if err = atomicWrite(a.executable(), binary, 0755); err != nil {
 		return err
 	}
@@ -188,25 +250,48 @@ func (a *app) install() error {
 		if err = os.Symlink(a.executable(), a.commandFile); err != nil {
 			return err
 		}
+		restore = append(restore, func() error { return a.remove(false, a.commandFile) })
+	} else if err != nil {
+		return err
 	}
 	for _, name := range backends {
+		if err = backup(a.service(name).plist, name == apfs); err != nil {
+			return err
+		}
 		if err = a.writeService(name); err != nil {
 			return err
 		}
 	}
 	for _, name := range backends {
-		if err = a.register(name, true); err != nil {
+		// 图形会话离线时，保留文件供下次登录加载。
+		if !a.serviceOnline(name) {
+			continue
+		}
+		loaded, e := a.unregister(name)
+		if e != nil {
+			return e
+		}
+		if loaded {
+			stopped = append(stopped, name)
+		}
+		if err = a.bootstrap(name); err != nil {
 			return err
 		}
+		started = append(started, name)
 	}
-	// 替换命令和服务后，再清理旧实现的程序文件。配置和运行记录共用。
+	// 服务均注册成功后再清理旧脚本，清理中途失败也可以恢复。
 	for _, file := range shellFiles {
-		if err = a.remove(false, filepath.Join(a.base, file)); err != nil {
+		path := filepath.Join(a.base, file)
+		if _, e := os.Lstat(path); os.IsNotExist(e) {
+			continue
+		}
+		if err = backup(path, false); err != nil {
+			return err
+		}
+		if err = a.remove(false, path); err != nil {
 			return err
 		}
 	}
-	fmt.Printf("已安装 Go 版，目标用户 %s，配置文件 %s\n", a.user, a.configFile)
-	fmt.Println("自动启动由 launchd 执行，运行 ramdisk status 查看挂载结果。")
 	return nil
 }
 
@@ -247,7 +332,10 @@ func (a *app) uninstall(purge bool) error {
 		}
 	}
 	for _, name := range backends {
-		if err := a.register(name, false); err != nil {
+		if !a.serviceOnline(name) {
+			continue
+		}
+		if _, err := a.unregister(name); err != nil {
 			return err
 		}
 	}
@@ -268,14 +356,28 @@ func (a *app) uninstall(purge bool) error {
 		}
 	}
 	// 仅删除空目录，不递归清理用户文件。
-	os.Remove(filepath.Join(a.base, "user"))
+	_ = syscall.Rmdir(filepath.Join(a.base, "user"))
 	if purge {
+		// 留有未知文件时必须保留归属，否则下一次安装无法确认目录的主人。
+		entries, err := os.ReadDir(a.base)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			switch entry.Name() {
+			case "owner", "config.json", "config.json.bak", "config.json.invalid":
+			default:
+				return fmt.Errorf("已卸载，但仍有残留文件，保留归属和配置，请检查 %s", filepath.Join(a.base, entry.Name()))
+			}
+		}
 		for _, file := range []string{a.configFile, a.configFile + ".bak", a.configFile + ".invalid", filepath.Join(a.base, "owner")} {
 			if err := a.remove(false, file); err != nil {
 				return err
 			}
 		}
-		os.Remove(a.base)
+		if err := os.Remove(a.base); err != nil {
+			return err
+		}
 		fmt.Println("已卸载并清除配置与备份")
 	} else {
 		fmt.Printf("已卸载，配置保留在 %s\n", a.configFile)

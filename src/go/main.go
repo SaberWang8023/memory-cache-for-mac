@@ -99,13 +99,15 @@ func (a *app) cli(args []string) error {
 		if action == "_auto" && target == "" {
 			return errors.New(usage)
 		}
-		if action != "status" && target != apfs && !a.admin {
-			if action == "_auto" {
-				return errors.New("tmpfs 自动启动需要系统服务")
-			}
+		if action == "_auto" && target == tmpfs && !a.admin {
+			return errors.New("tmpfs 自动启动需要系统服务")
+		}
+		err := a.manage(action, target, yes)
+		if err == errNeedAdmin {
+			// manage 已释放锁，提权后重新核对配置和挂载。
 			return a.elevate(os.Stdin, args...)
 		}
-		return a.manage(action, target, yes)
+		return err
 	}
 	return errors.New(usage)
 }
@@ -117,9 +119,14 @@ func showStatus(name string, s state, d *diskConfig) {
 	}
 	if s.dest != "" {
 		actual = fmt.Sprintf("运行中 %d MiB %s", s.mib, s.dest)
+		if s.pending {
+			actual += "（初始化未完成）"
+		}
 	}
 	fmt.Printf("%s %s，配置%s %d MiB %s\n", name, actual, enabled, d.mib, d.dest)
 }
+
+var errNeedAdmin = errors.New("操作 tmpfs 需要管理员权限")
 
 func (a *app) manage(action, target string, yes bool) error {
 	lock, err := a.lock()
@@ -129,10 +136,15 @@ func (a *app) manage(action, target string, yes bool) error {
 	defer lock.Close()
 	check := action != "stop" && action != "status"
 	c, err := a.load(check)
-	if err != nil {
+	if err != nil && action != "stop" {
 		return err
 	}
-	a.level = c.logLevel
+	// 停盘时配置仅用于日志级别，卸载依据来自独立的运行记录。
+	if err == nil {
+		a.level = c.logLevel
+	} else {
+		c = &config{}
+	}
 	if err = a.readBoot(); err != nil {
 		return err
 	}
@@ -160,7 +172,7 @@ func (a *app) manage(action, target string, yes bool) error {
 		states[name] = s
 		total += s.mib
 	}
-	var stopping, starting, paths, failed []string
+	var stopping, starting, resuming, paths, failed []string
 	for _, name := range backends {
 		if target != "" && target != name {
 			continue
@@ -172,7 +184,11 @@ func (a *app) manage(action, target string, yes bool) error {
 		}
 		if action != "stop" && d.Enabled {
 			if action == "start" && s.dest != "" {
-				a.log("info", "%s 已在运行 %s，如需应用配置请使用 restart", name, s.dest)
+				if s.pending {
+					resuming = append(resuming, name)
+				} else {
+					a.log("info", "%s 已在运行 %s，如需应用配置请使用 restart", name, s.dest)
+				}
 				continue
 			}
 			if s.dest != d.dest {
@@ -196,6 +212,9 @@ func (a *app) manage(action, target string, yes bool) error {
 			return err
 		}
 	}
+	if !a.admin && (slices.Contains(starting, tmpfs) || slices.Contains(stopping, tmpfs) || slices.Contains(resuming, tmpfs)) {
+		return errNeedAdmin
+	}
 	if len(stopping) > 0 && !yes {
 		if err = confirm(bufio.NewReader(os.Stdin), "即将卸载 "+strings.Join(paths, "、")+"，盘内全部数据将永久丢失。"); err != nil {
 			return err
@@ -207,6 +226,12 @@ func (a *app) manage(action, target string, yes bool) error {
 			failed = append(failed, name)
 		} else {
 			delete(states, name)
+		}
+	}
+	for _, name := range resuming {
+		if err = a.finishDisk(name, c.disks[name], states[name]); err != nil {
+			a.log("error", "%s 初始化失败，%v", name, err)
+			failed = append(failed, name)
 		}
 	}
 	for _, name := range starting {

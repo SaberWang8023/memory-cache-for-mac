@@ -28,7 +28,7 @@ volumes=$root/Volumes
 source "$root/mock.zsh" || exit 99
 "$@"`
 		switch name {
-		case "sudo", "dscl", "sysctl", "launchctl", "mount", "mount_tmpfs", "umount", "mdutil", "hdiutil", "diskutil":
+		case "sudo", "dscl", "sysctl", "launchctl", "mount", "mount_tmpfs", "umount", "mdutil", "hdiutil", "diskutil", "mkdir":
 			return exec.Command("/bin/zsh", append([]string{"-fc", mock, "_", name}, args...)...)
 		default:
 			return systemCommand(name, args...)

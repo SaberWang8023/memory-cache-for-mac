@@ -77,7 +77,7 @@ read_owner() {
 
 lock_manager() {
   [[ -f $base/lock && ! -L $base/lock ]] &&
-    zsystem flock -t 30 "$base/lock" || fail '无法取得管理锁，请稍后重试'
+    zsystem flock -f lock_fd -t 30 "$base/lock" || fail '无法取得管理锁，请稍后重试'
 }
 
 # 在目标目录创建临时文件，重命名时读者只会看到完整的旧文件或新文件。

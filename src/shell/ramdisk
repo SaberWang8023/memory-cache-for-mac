@@ -70,17 +70,26 @@ edit_config() {
 show_status() {
   local name=$1 current=未运行 enabled=已禁用
   if [[ -n $live[$name] ]]; then current="运行中 $actual[$name] MiB $live[$name]"; fi
+  if [[ $pending[$name] == yes ]]; then current+='（初始化未完成）'; fi
   if [[ $cfg[$name.enabled] == true ]]; then enabled=已启用; fi
   print -r -- "$name $current，配置$enabled $cfg[$name.mib] MiB $cfg[$name.path]"
 }
 
 manage() {
   local action=$1 target=$2 yes=$3 name check=yes dest
-  local -a selected=($backends) stopping=() starting=() failures=() paths=()
+  local -a selected=($backends) stopping=() starting=() resuming=() failures=() paths=()
+  shift 3
   local -i total=0
   [[ -z $target ]] || selected=("$target")
   if [[ $action == (stop|status) ]]; then check=no; fi
-  lock_manager && load_config "$check" && read_boot || return 1
+  lock_manager || return 1
+  if [[ $action == stop ]]; then
+    # 停盘只使用配置中的日志级别，配置损坏时仍按运行记录核验。
+    load_config no >/dev/null 2>&1 || cfg=()
+  else
+    load_config "$check" || return 1
+  fi
+  read_boot || return 1
   if [[ $action == _auto ]]; then
     [[ $cfg[$target.enabled] == true && $cfg[$target.autoStart] == true ]] || return 0
     action=start
@@ -96,10 +105,14 @@ manage() {
   done
   for name in $selected; do
     if [[ $action == status ]]; then show_status "$name"; continue; fi
-    dest=$cfg[$name.path]
     if [[ $action != stop && $cfg[$name.enabled] == true ]]; then
+      dest=$cfg[$name.path]
       if [[ $action == start && -n $live[$name] ]]; then
-        log info "$name 已在运行 $live[$name]，如需应用配置请使用 restart"
+        if [[ $pending[$name] == yes ]]; then
+          resuming+=("$name")
+        else
+          log info "$name 已在运行 $live[$name]，如需应用配置请使用 restart"
+        fi
         continue
       fi
       if [[ $live[$name] != "$dest" ]] && ! available "$dest"; then
@@ -116,6 +129,12 @@ manage() {
     fi
   done
   if (( $#starting )); then check_capacity "$total" || return 1; fi
+  if ! admin && (( ${starting[(I)tmpfs]} || ${stopping[(I)tmpfs]} || ${resuming[(I)tmpfs]} )); then
+    # 提权后的命令会重新取锁并核对配置和挂载。
+    zsystem flock -u "$lock_fd" || return 1
+    sudo "$base/ramdisk" "$action" "$@"
+    return
+  fi
   if (( $#stopping )) && [[ $yes != yes ]]; then
     confirm "即将卸载 ${(j:、:)paths}，盘内全部数据将永久丢失。" || return 1
   fi
@@ -123,6 +142,12 @@ manage() {
     if ! stop_disk "$name"; then
       failures+=("$name")
       log error "$name 无法卸载，保留原盘"
+    fi
+  done
+  for name in $resuming; do
+    if ! finish_disk "$name" "$device[$name]" "$identity[$name]"; then
+      failures+=("$name")
+      log error "$name 初始化失败"
     fi
   done
   for name in $starting; do
@@ -162,12 +187,10 @@ main() {
         esac
       done
       [[ $action != _auto || -n $target ]] || return 1
-      if [[ $action != status && $target != apfs ]] && ! admin; then
-        [[ $action != _auto ]] || { fail 'tmpfs 自动启动需要系统服务'; return 1; }
-        sudo "$base/ramdisk" "$action" "$@"
-        return
+      if [[ $action == _auto && $target == tmpfs ]] && ! admin; then
+        fail 'tmpfs 自动启动需要系统服务'; return 1
       fi
-      manage "$action" "$target" "$yes" ;;
+      manage "$action" "$target" "$yes" "$@" ;;
   esac
 }
 

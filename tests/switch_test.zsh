@@ -37,6 +37,27 @@ verify_retained() {
   contains '保留' "$sandbox/Volumes/我的 缓存/文件"
 }
 
+# 分别让第一个或第二个服务注册失败，核对程序、服务和挂载。
+verify_rollback() {
+  local previous=$1 next=$2 scope=$3
+  local daemon="$sandbox/Library/LaunchDaemons/com.local.ramdisk.plist"
+  local agent="$home/Library/LaunchAgents/com.local.ramdisk.plist"
+  cp "$daemon" "$sandbox/daemon"
+  cp "$agent" "$sandbox/agent"
+  : > "$sandbox/fail-$scope"
+  reject install_app "$next"
+  reject test -f "$sandbox/fail-$scope"
+  ok "$cmd" --version
+  contains "ramdisk ($previous)"
+  ok cmp "$daemon" "$sandbox/daemon"
+  ok cmp "$agent" "$sandbox/agent"
+  ok test -f "$sandbox/registered-system"
+  ok test -f "$sandbox/registered-gui"
+  verify_retained
+}
+verify_rollback shell go gui
+verify_rollback shell go system
+
 # 无效程序与编译失败均在替换入口之前退出。
 reject install_app go --binary "$sandbox/不存在"
 reject install_app go --binary "$repo/src/shell/ramdisk"
@@ -64,6 +85,11 @@ contains 'ramdisk (go)'
 verify_retained
 
 # 反向切换仍可用 Shell 正常管理这两块盘。
+verify_rollback go shell system
+verify_rollback go shell gui
+for file in common.zsh config.zsh disks.zsh config.example.json; do
+  reject test -e "$base/$file"
+done
 ok install_app shell
 ok "$cmd" --version
 contains 'ramdisk (shell)'
@@ -73,6 +99,25 @@ ok install_app go
 ok "$cmd" status
 cmp "$sandbox/out" "$sandbox/status"
 ok "$cmd" stop --yes
+
+# 两个实现均能接着完成另一版中断的初始化。
+configure '{"tmpfs":{},"apfs":{"enabled":true}}'
+for next in shell go; do
+  : > "$sandbox/no-downloads"
+  reject "$cmd" start
+  print -r -- 保留 > "$tmp/文件"
+  print -r -- 保留 > "$apfs/文件"
+  ok install_app "$next"
+  ok "$cmd" status
+  contains '初始化未完成'
+  unlink "$sandbox/no-downloads"
+  ok "$cmd" start
+  for dir in "$tmp" "$apfs"; do
+    contains 保留 "$dir/文件"
+    ok test -d "$dir/Downloads"
+  done
+  ok "$cmd" stop --yes
+done
 : > "$sandbox/build-failure"
 ok remove_app
 ok test -f "$config"
