@@ -1,0 +1,59 @@
+tests/run.zsh
+  s_bc0ecb0c9a5690::t_0d985aa2af19db 14-15,17-19,36-44
+tests/setup-mock.sh
+  s_bc0ecb0c9a5690::t_0fa14372559a64 1-8
+README.md
+  s_bc0ecb0c9a5690::t_b8b815c29fa9a7 7-9,11-15,17-23,26,52,56-58,103,136-153,156,159-161,166
+src/go/setup.go
+  s_bc0ecb0c9a5690::t_610ed802433f82 1-151,157-284
+  s_bc0ecb0c9a5690::t_ebcca055afd849 152-156
+src/shell/ramdisk
+  s_bc0ecb0c9a5690::t_610ed802433f82 1-174
+src/shell/setup.zsh
+  s_bc0ecb0c9a5690::t_610ed802433f82 1-142
+scripts/build.sh
+  s_bc0ecb0c9a5690::t_b89c2eb2f2c9ea 6,11
+scripts/setup.sh
+  s_bc0ecb0c9a5690::t_e9166accf53d00 4-34,40,43-64,67,70-81,84-87
+  s_bc0ecb0c9a5690::t_a60d328dbb3987 82-83
+src/go/config.go
+  s_bc0ecb0c9a5690::t_610ed802433f82 1-45,63-202,208-272
+  s_bc0ecb0c9a5690::t_ebcca055afd849 46-62,203-207
+.gitignore
+  s_bc0ecb0c9a5690::t_610ed802433f82 6
+tests/run.sh
+  s_bc0ecb0c9a5690::t_0fa14372559a64 4-11
+config/template.go
+  s_bc0ecb0c9a5690::t_5321f54fc177d6 1-7
+src/go/main.go
+  s_bc0ecb0c9a5690::t_610ed802433f82 1-231
+src/shell/config.zsh
+  s_bc0ecb0c9a5690::t_b89c2eb2f2c9ea 1-161
+tests/prepare.zsh
+  s_bc0ecb0c9a5690::t_0fa14372559a64 1-30
+tests/switch_test.zsh
+  s_bc0ecb0c9a5690::t_4d88fbcbc8377c 1-80
+  s_bc0ecb0c9a5690::t_ebcca055afd849 81-93
+src/go/editor.go
+  s_bc0ecb0c9a5690::t_ebcca055afd849 1-155
+src/shell/common.zsh
+  s_bc0ecb0c9a5690::t_81babdb71333d9 1-106
+src/shell/disks.zsh
+  s_bc0ecb0c9a5690::t_065d7049e8eea4 1-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f35a32c7b28e426c75e2e543fbdc3b273077f7b8",
+  "prompts": {},
+  "sessions": {
+    "s_bc0ecb0c9a5690": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ac9a-7f50-7502-b1dd-58074f696f3b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
