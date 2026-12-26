@@ -1,0 +1,19 @@
+README.md
+  s_f46c3854a87973::t_d9b45864324d42 37-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7cb71c34b27720ff16a97ebab45c491d722ab138",
+  "prompts": {},
+  "sessions": {
+    "s_f46c3854a87973": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2afc7-591c-72c1-938d-e14efa932faa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
