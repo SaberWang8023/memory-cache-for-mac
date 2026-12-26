@@ -1,0 +1,56 @@
+src/go/main.go
+  s_f46c3854a87973::t_0b59fe4f5536e7 102-107,110,122-124,129-130,139,142-147,175,187-191,215-217,231-236
+src/go/setup.go
+  s_f46c3854a87973::t_5edac07f137006 359,361-372,378-380
+  s_f46c3854a87973::t_422532e6f9ffe4 266,269,282,284-291
+  s_f46c3854a87973::t_3c85c008d73cf0 86,89-90,92-95,104-107,187-245,253-255,258-260,270-277,280,338
+  s_f46c3854a87973::t_28b98c95bd9b4a 96-98,100-103,267-268,335-337
+tests/uninstall_test.sh
+  s_f46c3854a87973::t_b912afebb4eebc 18-26
+src/go/integration_test.go
+  s_f46c3854a87973::t_b912afebb4eebc 31
+src/shell/setup.zsh
+  s_f46c3854a87973::t_65865eed4f39f4 53-57,69,89-112,116-123,126-150
+  s_f46c3854a87973::t_5edac07f137006 177-183,187
+src/go/disks.go
+  s_f46c3854a87973::t_0b59fe4f5536e7 21,202-203,233-242,348,350,361-369,372,375-379,382
+tests/runtime_test.sh
+  s_f46c3854a87973::t_b912afebb4eebc 139-201
+src/shell/common.zsh
+  s_f46c3854a87973::t_e0d0dd19e387b4 80
+README.md
+  s_f46c3854a87973::t_013aa680b25ea6 25-26,76,170-172,196
+  s_f46c3854a87973::t_33857a611b2f4f 197
+tests/mock.zsh
+  s_f46c3854a87973::t_b912afebb4eebc 9,13-16,24-34
+tests/install_test.sh
+  s_f46c3854a87973::t_28b98c95bd9b4a 11-19,39
+src/go/system.go
+  s_f46c3854a87973::t_3c85c008d73cf0 60-65,76,78,80
+tests/switch_test.zsh
+  s_f46c3854a87973::t_b912afebb4eebc 40-58,60,88,90-92
+  s_f46c3854a87973::t_28b98c95bd9b4a 59,89,102-120
+src/shell/ramdisk
+  s_f46c3854a87973::t_e0d0dd19e387b4 73,80-81,85-92,109,111-115,132-137,147,149-152,190-191,193
+  s_f46c3854a87973::t_422532e6f9ffe4 148
+src/shell/disks.zsh
+  s_f46c3854a87973::t_422532e6f9ffe4 182,186-188,192
+  s_f46c3854a87973::t_e0d0dd19e387b4 2,84,90-91,118-119,126-127,174,183-185,189-190
+  s_f46c3854a87973::t_e0cc58c80c4a3c 191
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "80d6cc9d6518b9dc3361124af58576252fc6d854",
+  "prompts": {},
+  "sessions": {
+    "s_f46c3854a87973": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2afc7-591c-72c1-938d-e14efa932faa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
