@@ -30,6 +30,8 @@ ramdisk setup
 
 重复执行 `setup` 会保留 Rust 版配置和运行中的盘，并重新注册服务。版本不一致时命令会提示更新。服务注册失败时会尝试恢复先前部署的程序、服务定义及加载状态。
 
+如果保留的配置内容无效，`setup` 会部署系统副本并提示修复，暂不加载服务。执行 `ramdisk config` 修正配置，或用 `ramdisk config --reset` 备份并恢复默认值，再执行 `ramdisk setup` 加载服务。配置文件归属或权限不安全时，安装仍会中止。
+
 ### 直接下载
 
 从 [GitHub Releases](https://github.com/SaberWang8023/ramdisk-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
@@ -93,7 +95,7 @@ directories = []
 ```
 
 - `enabled` 决定能否启动，`auto_start` 决定开机或登录时是否启动。保存配置不会自动卸载或重建现有盘。要立即应用新容量、路径等设置，请先备份盘内文件，再执行 `ramdisk restart`。
-- `size` 支持 `"auto"` 或正整数加 `M`、`G`，单位不区分大小写。自动容量按物理内存计算，不超过 16 GiB 时每盘 512 MiB，超过 16 且不超过 48 GiB 时每盘 1 GiB，更大时每盘 2 GiB。启用容量合计不得超过物理内存的 50%。单盘操作也会计入另一盘实际创建时的容量。tmpfs 设置的是容量上限，APFS 格式化后可用空间略小。
+- `size` 支持 `"auto"` 或正整数加 `M`、`G`，单位不区分大小写。自动容量按物理内存计算，不超过 16 GiB 时每盘 512 MiB，超过 16 且不超过 48 GiB 时每盘 1 GiB，更大时每盘 2 GiB。启用容量合计不得超过物理内存的 50%。单盘操作也会计入另一盘实际创建时的容量。tmpfs 设置的是容量上限。启用 APFS 时至少需 `"9M"`，其中一部分空间用于 GPT 分区表和文件系统。
 - `mount_point` 必须位于安装用户家目录下，`~` 按该账户展开。APFS 的 `volume_name` 是单个卷名，挂载在 `/Volumes/<卷名>`。
 - `directories` 只接受盘内相对路径，支持中文、空格和多级目录。`[]` 表示不预建。拒绝空路径段、`..`、符号链接等不安全路径，建盘前还会检查外部挂载和非空目录。
 - `exclude_from_spotlight` 会尝试创建 `.metadata_never_index` 并关闭索引，失败时记录警告。`log_level` 可选 `error`、`warn`、`info`、`debug`。
@@ -110,6 +112,7 @@ directories = []
 先执行 `ramdisk validate` 和 `ramdisk status`，再查看相应目录下的 `com.saberwang8023.ramdisk.log` 和 `com.saberwang8023.ramdisk.err.log`。
 
 - 初始化未完成时，保持创建时的路径和容量不变，排除错误后执行 `ramdisk start` 补做初始化。
+- 如果 `ramdisk status apfs` 提示设备创建中断，请先执行 `ramdisk stop apfs`，成功后再执行 `ramdisk start apfs`。清理前程序会核对设备身份、容量和分区状态。若无法确认设备仍是原来的空白 RAM 映像，程序会拒绝弹出，请先核对设备或保存数据后重启。
 - 配置损坏时仍可执行 `ramdisk stop`。停盘会核对启动会话、挂载路径与身份。APFS 还会核对卷 UUID、物理设备和 RAM 映像。若只在外部弹出了 APFS 卷，设备可能仍在线，请先核对设备或在保存数据后重启。
 - 双盘操作部分失败时会返回非零退出码，保留已成功的操作。请查看状态后再决定是否重试。
 

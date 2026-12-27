@@ -23,6 +23,19 @@ pub struct State {
     id: String,
     pub mib: u64,
     pub pending: bool,
+    // 尚无卷 UUID 时，用本次开机的 devfs 节点区分被复用的设备编号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_inode: Option<u64>,
+}
+
+impl State {
+    pub fn interrupted_device(&self) -> Option<&str> {
+        self.raw_inode.map(|_| self.device.as_str())
+    }
+
+    pub fn target(&self) -> &str {
+        self.interrupted_device().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,6 +70,8 @@ struct Image {
 struct Entity {
     #[serde(rename = "dev-entry")]
     device: Option<String>,
+    #[serde(rename = "mount-point")]
+    mount: Option<String>,
 }
 
 fn valid_device(value: &str) -> bool {
@@ -124,20 +139,43 @@ impl App {
         Ok(())
     }
 
-    fn image(&self, device: &str) -> Result<()> {
+    fn device_inode(&self, device: &str) -> Result<Option<u64>> {
         ensure!(valid_device(device), "RAM 设备编号无效");
+        let name = device.strip_prefix("/dev/").context("设备路径无效")?;
+        match fs::symlink_metadata(Path::new(&self.device_dir).join(name)) {
+            Ok(meta) => Ok(Some(meta.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn image(&self, s: &State, require_raw: bool) -> Result<()> {
+        let device = s.device.as_str();
+        ensure!(valid_device(device), "RAM 设备编号无效");
+        ensure!(
+            !require_raw || s.raw_inode.is_some(),
+            "缺少新建设备 {device} 的节点身份，拒绝操作"
+        );
+        let uri = format!("ram://{}", s.mib * 2048);
         let info: Images = plist::from_bytes(&self.bytes(true, HDI, &["info", "-plist"])?)?;
         ensure!(
-            info.images.iter().any(|img| img
-                .path
-                .as_deref()
-                .is_some_and(|p| p.starts_with("ram://"))
-                && img
-                    .entities
-                    .iter()
-                    .any(|e| e.device.as_deref() == Some(device))),
-            "无法确认 {device} 属于 RAM 映像，拒绝操作"
+            info.images
+                .iter()
+                .any(|img| img.path.as_deref() == Some(&uri)
+                    && (!require_raw
+                        || (img.entities.len() == 1 && img.entities[0].mount.is_none()))
+                    && img
+                        .entities
+                        .iter()
+                        .any(|e| e.device.as_deref() == Some(device))),
+            "无法确认 {device} 的 RAM 映像或分区状态，拒绝操作"
         );
+        if let Some(inode) = s.raw_inode {
+            ensure!(
+                self.device_inode(device)? == Some(inode),
+                "设备 {device} 已变化"
+            );
+        }
         Ok(())
     }
 
@@ -194,10 +232,22 @@ impl App {
                 }),
             "运行记录无效"
         );
+        if let Some(inode) = s.raw_inode {
+            ensure!(
+                i == APFS && s.pending && s.id.is_empty(),
+                "待清理设备记录无效"
+            );
+            self.check_mount(i, &s.path, false)?;
+            let Some(actual) = self.device_inode(&s.device)? else {
+                return Ok(None);
+            };
+            ensure!(inode == actual, "设备 {} 已变化，拒绝操作", s.device);
+            return Ok(Some(s));
+        }
         self.check_mount(i, &s.path, true)?;
         if self.mounted(&s.path)?.is_none() {
             ensure!(
-                i != APFS || !exists(&s.device)?,
+                i != APFS || self.device_inode(&s.device)?.is_none(),
                 "卷已离线但设备 {} 仍存在，请先核对设备或重启",
                 s.device
             );
@@ -220,9 +270,9 @@ impl App {
         )
     }
 
-    fn detach(&self, device: &str) -> Result<()> {
-        self.image(device)?;
-        self.run(true, HDI, &["detach", device])?;
+    fn detach(&self, s: &State, require_raw: bool) -> Result<()> {
+        self.image(s, require_raw)?;
+        self.run(true, HDI, &["detach", &s.device])?;
         Ok(())
     }
 
@@ -235,24 +285,12 @@ impl App {
             HDI,
             &["attach", "-nomount", &format!("ram://{}", d.mib * 2048)],
         )?;
-        let device = output
+        output
             .split_whitespace()
             .next()
             .filter(|s| valid_device(s))
-            .context("无法识别新建的 RAM 设备")?;
-        self.image(device)?;
-        let name = d.volume_name.as_deref().context("缺少卷名")?;
-        if let Err(e) = self.run(
-            true,
-            DISK,
-            &["partitionDisk", device, "GPT", "APFS", name, "0"],
-        ) {
-            if let Err(cleanup) = self.detach(device) {
-                bail!("{e:#}，清理 {device} 也失败，{cleanup:#}");
-            }
-            return Err(e);
-        }
-        Ok(device.to_owned())
+            .map(str::to_owned)
+            .context("无法识别新建的 RAM 设备")
     }
 
     pub fn create(&self, i: usize, d: &Disk, boot: &str) -> Result<State> {
@@ -291,14 +329,39 @@ impl App {
             id: String::new(),
             mib: d.mib,
             pending: true,
+            raw_inode: None,
         };
-        let result = self.identity(i, &d.path, &state.device).and_then(|id| {
-            state.id = id;
-            self.record(i, &state)
-        });
+        let mut partition_started = false;
+        let result = (|| -> Result<()> {
+            if i == APFS {
+                state.raw_inode = Some(
+                    self.device_inode(&state.device)?
+                        .context("找不到新建的 RAM 设备")?,
+                );
+                self.record(i, &state)?;
+                self.image(&state, true)?;
+                let name = d.volume_name.as_deref().context("缺少卷名")?;
+                partition_started = true;
+                self.run(
+                    true,
+                    DISK,
+                    &["partitionDisk", &state.device, "GPT", "APFS", name, "0"],
+                )?;
+            }
+            state.id = self.identity(i, &d.path, &state.device)?;
+            let mounted = State {
+                raw_inode: None,
+                ..state.clone()
+            };
+            self.record(i, &mounted)?;
+            state = mounted;
+            Ok(())
+        })();
         if let Err(e) = result {
             let cleanup = if i == APFS {
-                self.detach(&state.device)
+                self.detach(&state, !partition_started)
+                    .and_then(|_| self.remove(true, &self.state_path(i)))
+                    .with_context(|| format!("请核对设备 {}", state.device))
             } else if self.identity(i, &d.path, "").is_ok_and(|id| id == state.id) {
                 self.run(false, "/sbin/umount", &[&d.path]).map(|_| ())
             } else {
@@ -364,12 +427,15 @@ impl App {
             "状态已变化，取消卸载"
         );
         if i == APFS {
-            self.detach(&s.device)?;
+            self.detach(s, s.raw_inode.is_some())?;
         } else {
             self.run(false, "/sbin/umount", &[&s.path])?;
         }
         self.remove(i == APFS, &self.state_path(i))?;
-        self.log(Level::Info, format_args!("{} 已停止 {}", NAMES[i], s.path));
+        self.log(
+            Level::Info,
+            format_args!("{} 已停止 {}", NAMES[i], s.target()),
+        );
         Ok(())
     }
 }

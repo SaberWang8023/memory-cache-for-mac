@@ -18,6 +18,8 @@ struct Mac {
     apfs: String,
     images: usize,
     attached: bool,
+    uri: String,
+    info_failures: usize,
     creates: usize,
     busy: bool,
     foreign: bool,
@@ -73,19 +75,26 @@ impl Mac {
             }
             ("/usr/bin/hdiutil", ["attach", "-nomount", uri]) => {
                 assert!(user && !self.attached && uri.starts_with("ram://"));
+                fs::File::create_new(format!("{root}/dev/disk42"))?;
+                self.uri = uri.to_string();
                 self.images += 1;
                 self.attached = true;
                 out = "/dev/disk42\t".into();
             }
             ("/usr/bin/hdiutil", ["info", "-plist"]) => {
                 assert!(user && self.attached);
-                let image = if self.foreign {
-                    "/other"
+                if self.info_failures > 0 {
+                    self.info_failures -= 1;
+                    bail!("模拟映像查询失败");
+                }
+                let image = if self.foreign { "/other" } else { &self.uri };
+                let partition = if self.apfs.is_empty() {
+                    ""
                 } else {
-                    "ram://1048576"
+                    "<dict><key>dev-entry</key><string>/dev/disk42s1</string></dict>"
                 };
                 out = format!(
-                    "<plist version=\"1.0\"><dict><key>images</key><array><dict><key>image-path</key><string>{image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk42</string></dict></array></dict></array></dict></plist>"
+                    "<plist version=\"1.0\"><dict><key>images</key><array><dict><key>image-path</key><string>{image}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk42</string></dict>{partition}</array></dict></array></dict></plist>"
                 );
             }
             ("/usr/sbin/diskutil", ["partitionDisk", "/dev/disk42", "GPT", "APFS", name, "0"]) => {
@@ -115,6 +124,7 @@ impl Mac {
                     fs::remove_dir_all(&self.apfs)?;
                     self.apfs.clear();
                 }
+                fs::remove_file(format!("{root}/dev/disk42"))?;
                 self.attached = false;
             }
             ("/usr/bin/mdutil", ["-i", "off", _]) => bail!("模拟索引不可用"),
@@ -173,6 +183,7 @@ impl Fixture {
             "Library/Logs",
             "Users/test",
             "Volumes",
+            "dev",
             "Library/Application Support",
         ] {
             fs::create_dir_all(format!("{root}/{path}")).unwrap();
@@ -190,6 +201,7 @@ impl Fixture {
             home: format!("{root}/Users/test"),
             base: format!("{root}/Library/Application Support/Ramdisk"),
             volumes: format!("{root}/Volumes"),
+            device_dir: format!("{root}/dev"),
             library: format!("{root}/Library"),
             mock: Box::new(move |user, cmd, a| sys.borrow_mut().command(user, cmd, a, &root)),
         };
@@ -548,5 +560,129 @@ fn pending_disk_rejects_size_change_without_data_loss() -> Result<()> {
     assert!(f.run("start").is_err());
     assert_eq!(f.mac.borrow().creates, 1);
     assert!(f.app.current(TMP, "0")?.unwrap().pending);
+    Ok(())
+}
+
+#[test]
+fn apfs_checks_minimum_before_stopping_live_volume() -> Result<()> {
+    let mut f = Fixture::ready();
+    f.set("tmpfs.enabled=false\napfs.enabled=true\napfs.size='9M'");
+    f.run("start apfs")?;
+    let keep = format!("{}/keep", f.mac.borrow().apfs);
+    fs::write(&keep, "保留")?;
+    for size in ["1M", "8m"] {
+        f.set(&format!(
+            "tmpfs.enabled=false\napfs.enabled=true\napfs.size='{size}'"
+        ));
+        assert!(f.app.load(true).is_err());
+        assert!(f.run("restart apfs --yes").is_err());
+        assert_eq!(fs::read_to_string(&keep)?, "保留");
+    }
+    assert_eq!(f.mac.borrow().images, 1);
+    f.run("stop apfs --yes")?;
+    Ok(())
+}
+
+#[test]
+fn apfs_start_checks_only_selected_mount_path() -> Result<()> {
+    let mut f = Fixture::ready();
+    f.set("apfs.enabled=true");
+    f.app.load(true)?;
+    symlink(&f.app.home, format!("{}/tmpfs", f.app.home))?;
+    assert!(f.app.load(true).is_err());
+    assert!(f.run("start tmpfs").is_err());
+    f.app.admin = false;
+    for action in ["start apfs", "_auto apfs", "restart apfs --yes"] {
+        assert!(!f.run(action)?);
+        assert!(f.mac.borrow().attached);
+        f.run("stop apfs --yes")?;
+    }
+    assert_eq!(f.mac.borrow().creates, 0);
+    Ok(())
+}
+
+#[test]
+fn apfs_rechecks_image_before_rolling_back_attach() -> Result<()> {
+    let mut f = Fixture::ready();
+    f.set("apfs.enabled=true");
+    f.mac.borrow_mut().info_failures = 1;
+    assert!(f.run("start apfs").is_err());
+    assert!(!f.mac.borrow().attached);
+    assert!(!exists(&f.app.state_path(APFS))?);
+    f.run("start apfs")?;
+    assert!(f.mac.borrow().attached);
+    Ok(())
+}
+
+#[test]
+fn interrupted_attach_remains_accounted_for_until_safe_cleanup() -> Result<()> {
+    let mut f = Fixture::ready();
+    f.set("apfs.enabled=true\napfs.size='6G'");
+    f.mac.borrow_mut().info_failures = 2;
+    assert!(f.run("start apfs").is_err());
+    assert!(f.mac.borrow().attached);
+    assert!(exists(&f.app.state_path(APFS))?);
+    f.run("status apfs")?;
+    assert!(f.run("start apfs").is_err());
+    assert!(f.run("restart apfs --yes").is_err());
+    assert!(f.app.uninstall(true).is_err());
+    assert_eq!(f.mac.borrow().images, 1);
+    f.set("tmpfs.size='4G'");
+    assert!(f.run("start tmpfs").is_err());
+    assert_eq!(f.mac.borrow().creates, 0);
+    f.mac.borrow_mut().foreign = true;
+    assert!(f.run("stop apfs --yes").is_err());
+    f.mac.borrow_mut().foreign = false;
+    f.mac.borrow_mut().apfs = "已有分区".into();
+    assert!(f.run("stop apfs --yes").is_err());
+    f.mac.borrow_mut().apfs.clear();
+    assert!(f.mac.borrow().attached);
+    f.set("无效配置");
+    f.run("stop apfs --yes")?;
+    assert!(!f.mac.borrow().attached);
+    assert!(!exists(&f.app.state_path(APFS))?);
+    Ok(())
+}
+
+#[test]
+fn interrupted_attach_does_not_detach_reused_device_number() -> Result<()> {
+    let mut f = Fixture::ready();
+    f.set("apfs.enabled=true");
+    f.mac.borrow_mut().info_failures = 2;
+    assert!(f.run("start apfs").is_err());
+    let node = f._dir.path().join("dev/disk42");
+    fs::rename(&node, node.with_extension("old"))?;
+    fs::File::create_new(&node)?;
+    assert!(f.run("stop apfs --yes").is_err());
+    assert!(f.mac.borrow().attached);
+    Ok(())
+}
+
+#[test]
+fn damaged_config_can_be_repaired_after_reinstall() -> Result<()> {
+    let f = Fixture::new();
+    f.app.install()?;
+    f.set("broken");
+    f.app.uninstall(false)?;
+    f.app.install()?;
+    assert!(f.mac.borrow().loaded.is_empty());
+    protected(&f.app.binary(), false)?;
+    assert_eq!(
+        fs::read_to_string(format!("{}/version", f.app.base))?,
+        VERSION
+    );
+    assert_eq!(f.app.raw()?, b"broken");
+    f.app
+        .save(&digest(b"broken"), f.app.template().as_bytes())?;
+    assert_eq!(
+        fs::read(format!("{}.invalid", f.app.config_path()))?,
+        b"broken"
+    );
+    f.app.install()?;
+    assert_eq!(f.mac.borrow().loaded.len(), 2);
+    f.app.uninstall(false)?;
+    fs::set_permissions(f.app.config_path(), fs::Permissions::from_mode(0o666))?;
+    assert!(f.app.install().is_err());
+    assert!(!exists(&f.app.binary())?);
     Ok(())
 }

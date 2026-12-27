@@ -8,6 +8,8 @@ pub const TMP: usize = 0;
 pub const APFS: usize = 1;
 pub const NAMES: [&str; 2] = ["tmpfs", "apfs"];
 const TEMPLATE: &str = include_str!("../config/config.example.toml");
+// APFS 至少需要 8 MiB，整 MiB 配置还要为 GPT 和分区对齐留出空间。
+const MIN_APFS_MIB: u64 = 9;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +154,10 @@ impl App {
             }
             d.mib = size(&d.size, memory).with_context(|| format!("{name}.size 无效"))?;
             if d.enabled {
+                ensure!(
+                    i != APFS || d.mib >= MIN_APFS_MIB,
+                    "apfs.size 至少需要 {MIN_APFS_MIB} MiB（含 GPT 分区表）"
+                );
                 total += d.mib;
             }
         }

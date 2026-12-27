@@ -148,6 +148,7 @@ pub struct App {
     pub base: String,
     pub library: String,
     pub volumes: String,
+    pub device_dir: String,
     pub tmpfs: bool,
     pub level: Level,
     #[cfg(test)]
@@ -187,6 +188,7 @@ impl App {
             base: BASE.into(),
             library: "/Library".into(),
             volumes: "/Volumes".into(),
+            device_dir: "/dev".into(),
             tmpfs: fs::metadata("/sbin/mount_tmpfs")
                 .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0),
             level: Level::Info,

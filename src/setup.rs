@@ -103,8 +103,8 @@ impl App {
         if !exists(&config)? {
             atomic(&config, self.template().as_bytes(), 0o644)?;
         }
-        // 挂载点可能暂时被占用。注册后仍须允许用户通过 config 更换位置。
-        self.load(false)?;
+        // 文件归属和读取错误仍须中止安装。内容损坏时先部署用于修复配置的系统副本。
+        let validation = self.parse(&self.raw()?, false);
         let user = format!("{}/user", self.base);
         if !exists(&user)? {
             fs::create_dir(&user)?;
@@ -119,7 +119,13 @@ impl App {
         self.dirs(&self.home, "Library/LaunchAgents", true)?;
         self.dirs(&self.home, "Library/Logs", true)?;
         let binary = read(env::current_exe()?.canonicalize()?, 128 << 20)?;
-        self.deploy(&binary)?;
+        self.deploy(&binary, validation.is_ok())?;
+        if let Err(e) = validation {
+            eprintln!(
+                "已部署 ramdisk {VERSION}，配置无效，暂未加载服务：{e:#}\n请执行 ramdisk config 或 ramdisk config --reset 修复配置，再执行 ramdisk setup"
+            );
+            return Ok(());
+        }
         println!(
             "已部署 ramdisk {VERSION}，配置位于 {config}\n自动启动由 launchd 异步执行，请运行 ramdisk status 查看结果"
         );
@@ -144,7 +150,7 @@ impl App {
         Ok(())
     }
 
-    fn deploy(&self, binary: &[u8]) -> Result<()> {
+    fn deploy(&self, binary: &[u8], activate: bool) -> Result<()> {
         let services = self.services();
         let exe = self.binary();
         let mut backups = Vec::new();
@@ -198,7 +204,7 @@ impl App {
                 replace(s.file.clone(), i == APFS, &s.xml(&exe, i)?, 0o644)?;
             }
             for (i, s) in services.iter().enumerate() {
-                if self.online(s) {
+                if activate && self.online(s) {
                     self.bootstrap(s)?;
                     started.push(i);
                 }

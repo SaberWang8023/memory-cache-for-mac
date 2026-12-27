@@ -156,8 +156,9 @@ impl App {
     fn manage(&mut self, r: Request<'_>) -> Result<bool> {
         let _lock = self.lock()?;
         let mut action = r.action;
-        let check = !matches!(action, "stop" | "status");
-        let config = match self.load(check) {
+        let check_capacity = !matches!(action, "stop" | "status");
+        // 配置和总容量全局校验，实际挂载点只在目标盘启动前检查。
+        let config = match self.load(false) {
             Ok(c) => {
                 self.level = c.level;
                 Some(c)
@@ -183,7 +184,7 @@ impl App {
         let mut total = 0;
         for (i, name) in NAMES.iter().enumerate() {
             let selected = r.target.is_none_or(|target| i == target);
-            if !selected && !check {
+            if !selected && !check_capacity {
                 continue;
             }
             states[i] = self
@@ -197,6 +198,18 @@ impl App {
             }
             if action == "stop" {
                 stopping[i] = state.is_some();
+                continue;
+            }
+            if let Some(device) = state.and_then(State::interrupted_device) {
+                let message = format!(
+                    "APFS 设备 {device}（{actual} MiB）创建中断，请执行 ramdisk stop apfs 清理后重试"
+                );
+                if action == "status" {
+                    println!("{message}");
+                } else {
+                    eprintln!("{message}");
+                    failed[i] = true;
+                }
                 continue;
             }
             let d = &config.as_ref().unwrap().disks[i];
@@ -247,7 +260,9 @@ impl App {
             }
             if d.enabled {
                 if state.is_none_or(|s| s.path != d.path)
-                    && let Err(e) = self.available(&d.path)
+                    && let Err(e) = self
+                        .check_mount(i, &d.path, true)
+                        .and_then(|_| self.available(&d.path))
                 {
                     eprintln!("{name} 启动预检失败，{e:#}");
                     failed[i] = true;
@@ -272,7 +287,7 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| stopping[*i])
-                .map(|(_, s)| s.as_ref().unwrap().path.as_str())
+                .map(|(_, s)| s.as_ref().unwrap().target())
                 .collect();
             confirm(&format!(
                 "即将卸载 {}，盘内全部数据将永久丢失。",
