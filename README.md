@@ -34,7 +34,7 @@ ramdisk setup
 
 ### 直接下载
 
-从 [GitHub Releases](https://github.com/SaberWang8023/memory-cache-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
+从 [GitHub Releases](https://github.com/SaberWang8023/ramdisk-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
 
 ```sh
 archive=ramdisk-v1.0.0-aarch64-apple-darwin.tar.gz

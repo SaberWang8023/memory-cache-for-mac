@@ -36,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - name: 检查发布仓库
-        run: test "$GITHUB_REPOSITORY" = "SaberWang8023/memory-cache-for-mac"
+        run: test "$GITHUB_REPOSITORY" = "SaberWang8023/ramdisk-for-mac"
       - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo +stable xtask package "$GITHUB_REF_NAME"
       - name: 校验发布包和配方

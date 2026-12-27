@@ -4,7 +4,7 @@ use std::{env, fs, path::Path, process::Command};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
-const PROJECT: &str = "https://github.com/SaberWang8023/memory-cache-for-mac";
+const PROJECT: &str = "https://github.com/SaberWang8023/ramdisk-for-mac";
 
 fn run(cmd: &mut Command) -> Result<()> {
     ensure!(
