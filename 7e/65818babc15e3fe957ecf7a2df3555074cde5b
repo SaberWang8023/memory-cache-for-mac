@@ -1,0 +1,39 @@
+src/main.rs
+  s_cbd94ff5508e17::t_72305ccc2730d7 203,205
+  s_cbd94ff5508e17::t_f83dc356271333 159-161,187,263-265
+  s_cbd94ff5508e17::t_2393a8fbf3081e 204,206-214,290
+src/system.rs
+  s_cbd94ff5508e17::t_72305ccc2730d7 151,191
+README.md
+  s_cbd94ff5508e17::t_29252fd77c7669 33-34,98,115
+src/tests.rs
+  s_cbd94ff5508e17::t_651da3007f84fa 21-22,78-79,86-89,91-92,94,97,127,186
+  s_cbd94ff5508e17::t_72305ccc2730d7 204
+  s_cbd94ff5508e17::t_08921e170c8485 90,565-688
+src/disk.rs
+  s_cbd94ff5508e17::t_08921e170c8485 162-170,174-177,236-239,337-340,345-349,352-355,435-438
+  s_cbd94ff5508e17::t_72305ccc2730d7 28,32-35,37,144-145,250
+  s_cbd94ff5508e17::t_ed186464d39d99 155-158
+  s_cbd94ff5508e17::t_6addf3dd8aac08 26-27,31,36,38,73-74,142-143,146-153,159,171,173,178,235,240-246,273-275,288,292-293,332,334-336,341-344,350-351,356-359,362-364,430
+  s_cbd94ff5508e17::t_6a9ed2dd418955 29-30
+src/config.rs
+  s_cbd94ff5508e17::t_f83dc356271333 11-12,157-160
+src/setup.rs
+  s_cbd94ff5508e17::t_f83dc356271333 106-107,122-128,153,207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7e65818babc15e3fe957ecf7a2df3555074cde5b",
+  "prompts": {},
+  "sessions": {
+    "s_cbd94ff5508e17": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b7b6-8a2a-76d3-918f-0188ea5898cc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
