@@ -12,7 +12,7 @@
 
 ### Homebrew
 
-维护者完成[首次发布](#发布)后可用。
+维护者启用 [Homebrew Tap 同步](#发布)并发布配方后可用。首次安装可直接下载下方的预编译包。
 
 ```sh
 brew tap SaberWang8023/tap
@@ -34,7 +34,7 @@ ramdisk setup
 
 ### 直接下载
 
-从 [GitHub Releases](https://github.com/SaberWang8023/ramdisk-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
+从 [GitHub Releases](https://github.com/SaberWang8023/memory-cache-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
 
 ```sh
 archive=ramdisk-v1.0.0-aarch64-apple-darwin.tar.gz
@@ -147,11 +147,7 @@ cargo xtask package
 
 ## 发布
 
-首次发布前的准备工作如下。
-
-1. 将主仓库命名为 `SaberWang8023/ramdisk-for-mac`。创建公开仓库 `SaberWang8023/homebrew-tap`，以 README 初始化默认分支。
-2. 为 Tap 创建仅授权该仓库的 Fine-grained PAT，授予 `Contents: Read and write`。在主仓库的 Actions Secrets 中保存为 `HOMEBREW_TAP_TOKEN`。默认分支须允许该身份直接更新配方。
-3. 在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，运行 `cargo check --workspace` 同步 `Cargo.lock`。提交并推送经过验证的版本修改。标签必须为 `v` 加完整版本号。
+在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，运行 `cargo check --workspace` 同步 `Cargo.lock`。可在 `docs/releases/v<版本号>.md` 编写发布说明，缺省时由 GitHub 自动生成。提交并推送经过验证的版本修改。标签必须为 `v` 加完整版本号。
 
 例如发布 1.0.0 时，在待发布提交上执行以下命令。
 
@@ -160,6 +156,8 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-[GitHub Actions 工作流](.github/workflows/ci.yml) 在两个架构上检查格式、Clippy、测试与 CLI。版本标签通过检查后，工作流会构建并校验两个发布包，创建 GitHub Release，最后将该次发布的配方推送至 Tap 的 `Formula/ramdisk.rb`。若仅 Tap 更新失败，修复权限后重新运行失败的任务即可，无需重新生成已发布的文件。
+[GitHub Actions 工作流](.github/workflows/ci.yml) 在两个架构上检查格式、Clippy、测试与 CLI。版本标签通过检查后，工作流会构建并校验两个发布包，将它们与校验文件、配方一起发布到 GitHub Release。
+
+如需自动同步配方，请创建公开仓库 `SaberWang8023/homebrew-tap` 并初始化默认分支。为该仓库单独创建拥有 `Contents: Read and write` 权限的 Fine-grained PAT，确认默认分支允许该身份直接更新配方。在主仓库的 Actions Secrets 中保存为 `HOMEBREW_TAP_TOKEN`，并将 Actions 变量 `HOMEBREW_TAP_ENABLED` 设为 `true`。此后发版会同步更新 Tap 的 `Formula/ramdisk.rb`。若仅 Tap 更新失败，修复后重新运行失败的任务即可。
 
 若升级后发现问题，可从之前的可信 Release 取回匹配架构的程序，先确认配置和运行记录兼容，再执行该版本的 `setup`。若无法确认兼容性，先用当前版本保存数据、停止内存盘并卸载，不要让旧程序直接接管挂载。

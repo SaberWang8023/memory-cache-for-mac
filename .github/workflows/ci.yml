@@ -35,12 +35,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: 检查发布条件
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          test -n "$TAP_TOKEN" || { echo "缺少 HOMEBREW_TAP_TOKEN"; exit 1; }
-          test "$GITHUB_REPOSITORY" = "SaberWang8023/ramdisk-for-mac"
+      - name: 检查发布仓库
+        run: test "$GITHUB_REPOSITORY" = "SaberWang8023/memory-cache-for-mac"
       - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo +stable xtask package "$GITHUB_REF_NAME"
       - name: 校验发布包和配方
@@ -54,11 +50,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          notes=(--generate-notes)
+          file="docs/releases/$GITHUB_REF_NAME.md"
+          if test -f "$file"; then notes=(--notes-file "$file"); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ramdisk $GITHUB_REF_NAME" "${notes[@]}" \
             dist/*.tar.gz dist/SHA256SUMS dist/ramdisk.rb
 
   tap:
     needs: release
+    if: vars.HOMEBREW_TAP_ENABLED == 'true'
     concurrency: ramdisk-homebrew
     runs-on: ubuntu-latest
     steps:
