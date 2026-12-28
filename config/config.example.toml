@@ -1,0 +1,19 @@
+# 日志级别可选 error、warn、info、debug
+log_level = "info"
+
+[tmpfs]
+enabled = true
+auto_start = true
+# 可设为 auto、512M、2G 等
+size = "auto"
+mount_point = "~/tmpfs"
+exclude_from_spotlight = true
+directories = ["Downloads", "Cache/Chrome", "Cache/Music"]
+
+[apfs]
+enabled = false
+auto_start = true
+size = "auto"
+volume_name = "Ramdisk"
+exclude_from_spotlight = true
+directories = ["Downloads", "Cache/Chrome", "Cache/Music"]

@@ -1,0 +1,363 @@
+use crate::config::{Level, TMP, relative};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env,
+    fs::{self, File, OpenOptions, Permissions},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub const BASE: &str = "/Library/Application Support/Ramdisk";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+pub fn uid() -> u32 {
+    // geteuid 不读取指针，也不会失败。
+    unsafe { libc::geteuid() }
+}
+
+pub fn confirm(message: &str) -> Result<()> {
+    eprintln!("{message} 输入 yes 确认，其他输入取消。");
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    ensure!(line.trim() == "yes", "操作已取消");
+    Ok(())
+}
+
+pub fn protected(path: &str, dir: bool) -> Result<()> {
+    let m = fs::symlink_metadata(path)
+        .with_context(|| format!("无法读取 {path}，请检查 ramdisk setup"))?;
+    let owner = if cfg!(test) { uid() } else { 0 };
+    ensure!(
+        (if dir {
+            m.is_dir()
+        } else {
+            m.is_file() && m.nlink() == 1
+        }) && m.uid() == owner
+            && m.mode() & 0o022 == 0,
+        "要求 root 持有、组和其他用户不可写且不能为链接 {path}"
+    );
+    Ok(())
+}
+
+pub fn exists(path: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn read(path: impl AsRef<Path>, max: u64) -> Result<Vec<u8>> {
+    read_checked(path.as_ref(), max, None)
+}
+
+pub fn read_user(path: &str, max: u64, owner: u32) -> Result<Vec<u8>> {
+    read_checked(Path::new(path), max, Some(owner))
+}
+
+fn read_checked(path: &Path, max: u64, owner: Option<u32>) -> Result<Vec<u8>> {
+    let flags = if owner.is_some() {
+        libc::O_NOFOLLOW_ANY
+    } else {
+        libc::O_NOFOLLOW
+    };
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    ensure!(
+        meta.is_file() && owner.is_none_or(|id| meta.uid() == id && meta.nlink() == 1),
+        "文件类型、链接或归属不安全 {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    f.take(max + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "文件过大 {}", path.display());
+    Ok(bytes)
+}
+
+pub fn atomic(path: &str, data: &[u8], mode: u32) -> Result<()> {
+    if exists(path)? {
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "拒绝替换非普通文件 {path}"
+        );
+    }
+    let mut temp =
+        tempfile::NamedTempFile::new_in(Path::new(path).parent().context("目标路径无效")?)?;
+    temp.write_all(data)?;
+    if uid() == 0 {
+        std::os::unix::fs::fchown(temp.as_file(), None, Some(0))?;
+    }
+    temp.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/sudo");
+    cmd.arg("--").arg(program).args(args);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(data) = input {
+        child.stdin.take().unwrap().write_all(data)?;
+    }
+    ensure!(child.wait()?.success(), "管理员操作未完成");
+    Ok(())
+}
+
+fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("无法启动 {cmd:?}"))?;
+    if let Some(bytes) = input {
+        child.stdin.take().unwrap().write_all(bytes)?;
+    }
+    let out = child.wait_with_output()?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} 执行失败，{} {} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim(),
+        String::from_utf8_lossy(&out.stdout).trim()
+    );
+    Ok(out.stdout)
+}
+
+#[cfg(test)]
+pub type Mock = Box<dyn Fn(bool, &str, &[&str]) -> Result<Vec<u8>>>;
+
+pub struct App {
+    pub admin: bool,
+    pub uid: u32,
+    pub home: String,
+    pub base: String,
+    pub library: String,
+    pub volumes: String,
+    pub device_dir: String,
+    pub tmpfs: bool,
+    pub level: Level,
+    #[cfg(test)]
+    pub mock: Mock,
+}
+
+impl App {
+    pub fn new(setup: bool) -> Result<Self> {
+        let admin = uid() == 0;
+        let actor = if admin {
+            env::var("SUDO_UID")
+                .ok()
+                .map(|s| s.parse::<u32>())
+                .transpose()?
+                .unwrap_or(0)
+        } else {
+            uid()
+        };
+        let owner = format!("{BASE}/owner.uid");
+        let target = if setup && !exists(&owner)? {
+            ensure!(actor != 0, "请用目标用户执行 ramdisk setup");
+            actor
+        } else {
+            protected(BASE, true)?;
+            protected(&owner, false)?;
+            let id = fs::read_to_string(&owner)?.trim().parse::<u32>()?;
+            ensure!(
+                id != 0 && (actor == 0 || actor == id),
+                "只允许安装用户管理内存盘"
+            );
+            id
+        };
+        let mut app = Self {
+            admin,
+            uid: target,
+            home: String::new(),
+            base: BASE.into(),
+            library: "/Library".into(),
+            volumes: "/Volumes".into(),
+            device_dir: "/dev".into(),
+            tmpfs: fs::metadata("/sbin/mount_tmpfs")
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0),
+            level: Level::Info,
+            #[cfg(test)]
+            mock: Box::new(|_, _, _| bail!("测试中禁止执行系统命令")),
+        };
+        let name = app.run(false, "/usr/bin/id", &["-nu", &target.to_string()])?;
+        ensure!(
+            !name.contains('/') && !name.starts_with('-') && !name.is_empty(),
+            "账户名无效"
+        );
+        let info = app.run(
+            false,
+            "/usr/bin/dscl",
+            &[
+                ".",
+                "-read",
+                &format!("/Users/{name}"),
+                "NFSHomeDirectory",
+                "UniqueID",
+            ],
+        )?;
+        let field = |key: &str| {
+            info.lines()
+                .find_map(|s| s.strip_prefix(key))
+                .context("无法读取账户信息")
+        };
+        let home = field("NFSHomeDirectory: ")?;
+        ensure!(
+            field("UniqueID: ")?.parse::<u32>()? == target
+                && home.starts_with("/Users/")
+                && fs::canonicalize(home)? == Path::new(home)
+                && fs::metadata(home)?.uid() == target,
+            "目标用户或家目录无效"
+        );
+        app.home = home.into();
+        Ok(app)
+    }
+
+    pub fn binary(&self) -> String {
+        format!("{}/ramdisk", self.base)
+    }
+
+    pub fn lock(&self) -> Result<File> {
+        protected(&self.base, true)?;
+        let file = File::open(&self.base)?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(30) => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Err(e) => bail!("管理锁不可用，请稍后再试，{e}"),
+            }
+        }
+    }
+
+    pub fn bytes(&self, user: bool, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        {
+            (self.mock)(user, program, args)
+        }
+        #[cfg(not(test))]
+        {
+            output(self.command(user, program, args), None)
+        }
+    }
+
+    fn command(&self, user: bool, program: &str, args: &[&str]) -> Command {
+        let mut cmd = if user && self.admin {
+            let mut cmd = Command::new("/usr/bin/sudo");
+            cmd.args(["-n", "-H", "-u", &format!("#{}", self.uid), "--", program]);
+            cmd
+        } else {
+            Command::new(program)
+        };
+        cmd.env_clear()
+            .env("PATH", SYSTEM_PATH)
+            .env("LC_ALL", "en_US.UTF-8");
+        if !self.home.is_empty() && !self.admin {
+            cmd.env("HOME", &self.home);
+        }
+        cmd.args(args);
+        cmd
+    }
+
+    pub fn run(&self, user: bool, program: &str, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.bytes(user, program, args)?)?
+            .trim_end_matches('\n')
+            .to_owned())
+    }
+
+    pub fn sysctl(&self, name: &str) -> Result<String> {
+        let value = self.run(false, "/usr/sbin/sysctl", &["-n", name])?;
+        ensure!(!value.is_empty(), "无法读取 {name}");
+        Ok(value)
+    }
+
+    pub fn write(&self, user: bool, path: &str, data: &[u8], mode: u32) -> Result<()> {
+        if user && self.admin && !cfg!(test) {
+            // 仅在降权后的子进程中打开用户可写目录。
+            let exe = self.binary();
+            protected(&exe, false)?;
+            let cmd = self.command(true, &exe, &["_write", path]);
+            output(cmd, Some(data))?;
+        } else {
+            atomic(path, data, mode)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, user: bool, path: &str) -> Result<()> {
+        if !exists(path)? {
+            return Ok(());
+        }
+        if user && self.admin && !cfg!(test) {
+            self.run(true, "/bin/rm", &["-f", path])?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_mount(&self, i: usize, path: &str, check: bool) -> Result<()> {
+        let base = if i == TMP { &self.home } else { &self.volumes };
+        let rel = path
+            .strip_prefix(&format!("{base}/"))
+            .context("挂载点必须位于指定目录下")?;
+        relative(rel)?;
+        ensure!(
+            path.len() < 1024 && (i == TMP || (!rel.contains('/') && !rel.starts_with('-'))),
+            "挂载路径或卷名无效 {path}"
+        );
+        if check {
+            self.dirs(base, rel, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn dirs(&self, base: &str, sub: &str, create: bool) -> Result<()> {
+        ensure!(fs::symlink_metadata(base)?.is_dir(), "根目录无效 {base}");
+        let mut path = base.to_owned();
+        for part in sub.split('/') {
+            path.push('/');
+            path.push_str(part);
+            if !exists(&path)? {
+                if !create {
+                    return Ok(());
+                }
+                self.run(true, "/bin/mkdir", &["-m", "700", &path])?;
+            }
+            ensure!(
+                fs::symlink_metadata(&path)?.is_dir(),
+                "拒绝符号链接或非目录 {path}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn log(&self, level: Level, msg: impl std::fmt::Display) {
+        if level <= self.level {
+            if level <= Level::Warn {
+                eprintln!("[warn] {msg}");
+            } else if level == Level::Info {
+                println!("[info] {msg}");
+            } else {
+                println!("[debug] {msg}");
+            }
+        }
+    }
+}

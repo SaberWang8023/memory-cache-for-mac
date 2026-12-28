@@ -1,132 +1,163 @@
-# memory-cache-for-mac
+# ramdisk-for-mac
 
-一个用于 macOS 的易失性内存缓存安装脚本，会按照 backend 选择不同的 service mode，在登录后自动准备缓存目录或卷。
+用一个 Rust 可执行文件管理 macOS 的 tmpfs 和 APFS 内存盘。目标系统为 macOS 12 及以上，分别提供 Apple Silicon 和 Intel 预编译包。运行时使用 macOS 自带的磁盘工具和 launchd，无需安装 Rust，也没有常驻管理进程。
 
-当前实现只有两种受支持的组合：
-
-| Backend | Service mode | 默认挂载路径 | 安装权限 |
-| --- | --- | --- | --- |
-| `tmpfs` | `LaunchDaemon` | `~/tmpfs` | 需要 `sudo` |
-| `apfs` | `LaunchAgent` | `/Volumes/Ramdisk` | 当前用户即可安装 |
-
-不要把必须在注销、重启、卸载挂载点、eject 卷或重新安装后继续保留的数据放在这里。
-
-## 使用场景
-
-- 临时下载目录
-- 浏览器缓存
-- 音乐应用缓存
-- 构建缓存或其他可丢弃的 scratch 数据
-
-## Backend 与 service mode
-
-`tmpfs` backend 会安装为 `LaunchDaemon`。脚本和 `plist` 写入系统路径，运行时以 root 挂载 `tmpfs`，再把目录所有权修正给目标用户，所以安装时必须使用 `sudo`。
-
-`apfs` backend 会安装为 `LaunchAgent`。脚本和 `plist` 只写入当前用户目录，挂载点固定为 `/Volumes/<APFS_DISK_NAME>`，默认就是 `/Volumes/Ramdisk`。
-
-安装脚本不会在 backend 之间静默回退。如果选定的 backend 无法工作，运行时会直接报错退出。
-
-`tmpfs` 和 `apfs` 可以同时安装。默认安装仍只安装推荐 backend；如果想同时使用两者，可以分别执行：
-
-```sh
-sudo ./install.sh --backend tmpfs
-./install.sh --backend apfs
-```
-
-重复安装同一个 backend 会覆盖该 backend 的脚本和 plist，但不会删除另一个 backend，也不会自动重建已经挂载的 tmpfs 或 APFS ramdisk。修改 `--size` 后，如果对应 backend 已经挂载，需要手动清理挂载点并重启 service 才会立即使用新容量。
-
-## 容量建议
-
-安装器会根据物理内存给出默认容量建议：
-
-| 物理内存 | 推荐容量 |
-| --- | --- |
-| `<= 16 GB` | `512m` |
-| `> 16 GB` 且 `<= 48 GB` | `1g` |
-| `> 48 GB` | `2g` |
-
-这只是默认值。你可以在安装时改成别的容量。
+**内存盘只适合可以丢弃的数据。停止、重建、弹出或重启系统都可能永久丢失盘内文件。** 程序只创建空目录，不迁移缓存、不创建缓存软链接，也不更改应用设置。
 
 ## 安装
 
-交互式安装：
+每台 Mac 由一个本地账户管理。请使用该账户执行以下命令，需要管理员权限时程序会调用 `sudo`。首次 `setup` 会创建配置、注册服务并尝试启动启用了自启动的盘。
+
+**本分支按全新安装设计。** 不读取旧版 JSON 配置，不迁移或接管旧服务、挂载和运行记录。先保存有用的数据。若已安装旧版，请使用对应版本的卸载流程处理路径冲突。旧版占用 `~/tmpfs` 时，新版不会卸载它。需要并存时，请在新版配置中选择另一个挂载点。
+
+### Homebrew
+
+维护者启用 [Homebrew Tap 同步](#发布)并发布配方后可用。首次安装可直接下载下方的预编译包。
 
 ```sh
-./install.sh
+brew tap SaberWang8023/tap
+brew install ramdisk
+ramdisk setup
+ramdisk status
 ```
 
-非交互示例：
+Homebrew 负责安装命令。系统服务只执行 `setup` 部署的、由 root 持有的副本。升级时执行以下两步。
 
 ```sh
-sudo ./install.sh --backend tmpfs
-./install.sh --backend apfs
-./install.sh --size 1g
-sudo ./install.sh --backend tmpfs --size 512m
+brew upgrade ramdisk
+ramdisk setup
 ```
 
-### `tmpfs` 安装产物
+重复执行 `setup` 会保留 Rust 版配置和运行中的盘，并重新注册服务。版本不一致时命令会提示更新。服务注册失败时会尝试恢复先前部署的程序、服务定义及加载状态。
 
-```text
-/usr/local/libexec/create_tmpfs_cache.sh
-/Library/LaunchDaemons/com.local.memory-cache.plist
-/Library/Logs/memory-cache.log
-/Library/Logs/memory-cache.err.log
-```
+如果保留的配置内容无效，`setup` 会部署系统副本并提示修复，暂不加载服务。执行 `ramdisk config` 修正配置，或用 `ramdisk config --reset` 备份并恢复默认值，再执行 `ramdisk setup` 加载服务。配置文件归属或权限不安全时，安装仍会中止。
 
-挂载点默认位于目标用户的 `~/tmpfs`。
+### 直接下载
 
-### `apfs` 安装产物
-
-```text
-~/.local/bin/create_apfs_cache.sh
-~/Library/LaunchAgents/com.local.memory-cache.plist
-~/Library/Logs/memory-cache.log
-~/Library/Logs/memory-cache.err.log
-```
-
-挂载点默认位于 `/Volumes/Ramdisk`。
-
-### 默认缓存目录
-
-无论使用哪种 backend，挂载成功后都会在缓存根目录下创建：
-
-```text
-Downloads
-Cache/Chrome
-Cache/Music
-```
-
-## 修改容量
-
-容量在安装时写入已安装的运行脚本。后续如需修改容量，请重新运行安装命令：
+从 [GitHub Releases](https://github.com/SaberWang8023/ramdisk-for-mac/releases) 下载对应架构的压缩包和同一版本的 `SHA256SUMS`。Apple Silicon 选 `aarch64`，Intel 选 `x86_64`。以下示例在空目录中安装 Apple Silicon 版，版本号按实际下载文件调整。
 
 ```sh
-./install.sh --backend apfs --size 1g
-sudo ./install.sh --backend tmpfs --size 512m
+archive=ramdisk-v1.0.0-aarch64-apple-darwin.tar.gz
+grep -F "  $archive" SHA256SUMS | shasum -a 256 -c - &&
+  tar -xzf "$archive" &&
+  codesign --verify --strict ./ramdisk &&
+  ./ramdisk --version
 ```
 
-挂载路径和默认缓存目录固定；当前版本不支持通过配置文件修改。
+确认校验通过和下载来源可信后，将 `ramdisk` 放在自己的 `PATH` 目录中，或保留在原处，执行 `./ramdisk setup`。后续命令相应使用 `./ramdisk`。手动升级时替换命令文件并重新执行 `setup`。
+
+发布包使用临时签名（ad-hoc），没有 Developer ID 签名和 Apple 公证。SHA-256 用于核对文件完整性，不能证明发布者身份。浏览器下载可能触发 [macOS 安全检查](https://support.apple.com/zh-cn/102445)。
+
+## 常用命令
+
+| 命令 | 行为 |
+| --- | --- |
+| `ramdisk --help`、`ramdisk --version` | 查看帮助或版本，无需初始化 |
+| `ramdisk setup` | 初始化或更新受保护的系统副本及两项服务 |
+| `ramdisk config` | 使用普通用户的 `$EDITOR` 编辑临时副本，默认 `nano` |
+| `ramdisk config --reset` | 确认后备份配置并恢复默认值 |
+| `ramdisk validate` | 校验配置、容量和路径 |
+| `ramdisk status` | 对照实际挂载和配置，检查是否需要补做初始化 |
+| `ramdisk start` | 创建已启用的盘，保留已有挂载，重试未完成的初始化 |
+| `ramdisk stop` | 停止已管理的盘，保留自启动偏好 |
+| `ramdisk restart` | 重建已启用的盘并卸载已禁用的盘 |
+| `ramdisk uninstall` | 删除系统部署、服务、日志和运行记录，保留配置、备份和安装归属 |
+| `ramdisk uninstall --purge` | 同时清理配置、备份及归属。遇到未知文件时保留并报告 |
+
+`start`、`stop`、`restart`、`status` 后可追加 `tmpfs` 或 `apfs` 单独操作。例如 `ramdisk restart apfs` 只重建 APFS。停止或重建运行中的盘前需要输入 `yes`。只有 `stop` 和 `restart` 接受 `--yes` 跳过确认。忙碌的盘不会被强制弹出。即使重建失败，已经卸载的盘也无法找回原数据。
+
+## 配置
+
+唯一生效配置为 `/Library/Application Support/Ramdisk/config.toml`。目录权限为 `0755`，配置权限为 `0644`，两者由 root 持有。请勿在配置中保存秘密。运行记录与配置分开存储。
+
+推荐使用 `ramdisk config`。保存时程序会校验内容、检查编辑冲突，再提权备份并原子替换文件，保留注释与格式。上一份有效配置保存在 `config.toml.bak`。如果原文件损坏，则保存到 `config.toml.invalid`，保留原有的有效备份。编辑器参数用空白分隔，不执行 Shell 展开。
+
+字段均可省略，缺失字段按[内置模板](config/config.example.toml)补全，数组整体替换。支持 tmpfs 时默认只启用 tmpfs，否则只启用 APFS。也可以同时启用两种盘或全部禁用。以下示例在支持 tmpfs 的系统上配置一个 2 GiB 的盘。
+
+```toml
+log_level = "info"
+
+[tmpfs]
+enabled = true
+auto_start = true
+size = "2G"
+mount_point = "~/tmpfs"
+exclude_from_spotlight = true
+directories = ["Downloads", "Cache/Chrome", "Cache/Music"]
+
+[apfs]
+enabled = false
+auto_start = true
+size = "auto"
+volume_name = "Ramdisk"
+exclude_from_spotlight = true
+directories = []
+```
+
+- `enabled` 决定能否启动，`auto_start` 决定开机或登录时是否启动。保存配置不会自动卸载或重建现有盘。要立即应用新容量、路径等设置，请先备份盘内文件，再执行 `ramdisk restart`。
+- `size` 支持 `"auto"` 或正整数加 `M`、`G`，单位不区分大小写。自动容量按物理内存计算，不超过 16 GiB 时每盘 512 MiB，超过 16 且不超过 48 GiB 时每盘 1 GiB，更大时每盘 2 GiB。启用容量合计不得超过物理内存的 50%。单盘操作也会计入另一盘实际创建时的容量。tmpfs 设置的是容量上限。启用 APFS 时至少需 `"9M"`，其中一部分空间用于 GPT 分区表和文件系统。
+- `mount_point` 必须位于安装用户家目录下，`~` 按该账户展开。APFS 的 `volume_name` 是单个卷名，挂载在 `/Volumes/<卷名>`。
+- `directories` 只接受盘内相对路径，支持中文、空格和多级目录。`[]` 表示不预建。拒绝空路径段、`..`、符号链接等不安全路径，建盘前还会检查外部挂载和非空目录。
+- `exclude_from_spotlight` 会尝试创建 `.metadata_never_index` 并关闭索引，失败时记录警告。`log_level` 可选 `error`、`warn`、`info`、`debug`。
+
+## 自动启动与排查
+
+两个服务由 launchd 加载时各运行一次，完成后退出。APFS 在图形会话尚未上线时等到下次登录。手动操作 APFS 无需管理员权限，创建、初始化或卸载 tmpfs 时按需提权。
+
+| 后端 | 服务定义 | 日志目录 |
+| --- | --- | --- |
+| tmpfs，开机启动 | `/Library/LaunchDaemons/com.saberwang8023.ramdisk.plist` | `/Library/Logs/` |
+| APFS，登录启动 | `~/Library/LaunchAgents/com.saberwang8023.ramdisk.plist` | `~/Library/Logs/` |
+
+先执行 `ramdisk validate` 和 `ramdisk status`，再查看相应目录下的 `com.saberwang8023.ramdisk.log` 和 `com.saberwang8023.ramdisk.err.log`。
+
+- 初始化未完成时，保持创建时的路径和容量不变，排除错误后执行 `ramdisk start` 补做初始化。
+- 如果 `ramdisk status apfs` 提示设备创建中断，请先执行 `ramdisk stop apfs`，成功后再执行 `ramdisk start apfs`。清理前程序会核对设备身份、容量和分区状态。若无法确认设备仍是原来的空白 RAM 映像，程序会拒绝弹出，请先核对设备或保存数据后重启。
+- 配置损坏时仍可执行 `ramdisk stop`。停盘会核对启动会话、挂载路径与身份。APFS 还会核对卷 UUID、物理设备和 RAM 映像。若只在外部弹出了 APFS 卷，设备可能仍在线，请先核对设备或在保存数据后重启。
+- 双盘操作部分失败时会返回非零退出码，保留已成功的操作。请查看状态后再决定是否重试。
 
 ## 卸载
 
-```sh
-./uninstall.sh --backend apfs
-sudo ./uninstall.sh --backend tmpfs
-sudo ./uninstall.sh --all
-```
-
-不带参数时，如果只发现一个 backend，会卸载该 backend；如果两个 backend 都存在，会要求明确指定 `--backend apfs`、`--backend tmpfs` 或 `--all`。
-
-`--all` 包含 tmpfs 时必须从一开始就使用 `sudo`。卸载会移除目标 backend 的安装文件和日志，但不会自动做下面这些事：
-
-- 不会自动卸载 `~/tmpfs`
-- 不会自动删除 `~/tmpfs` 目录
-- 不会自动 eject `/Volumes/<APFS_DISK_NAME>`
-- 不会自动删除 `/Volumes/<APFS_DISK_NAME>` 中原有内容
-
-需要时请手动清理：
+先保存盘内需要保留的文件，再按顺序执行。要删除配置，请将第二步换成 `ramdisk uninstall --purge`。
 
 ```sh
-sudo umount ~/tmpfs
-diskutil eject /Volumes/Ramdisk
+ramdisk stop
+ramdisk uninstall
+brew uninstall ramdisk
 ```
+
+直接下载的用户最后自行删除下载的命令文件即可。单独移除 Homebrew 包不会清理系统副本和 launchd 服务。
+
+## 开发与验证
+
+在 macOS 上安装 Xcode 命令行工具和稳定版 Rust，使用普通用户执行以下命令。测试在临时目录中模拟系统服务、提权和磁盘命令，不操作真实挂载。
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+cargo xtask package
+./dist/ramdisk --version
+(cd dist && shasum -a 256 -c SHA256SUMS)
+```
+
+[打包工具](xtask/src/main.rs) 在 `dist/` 生成本机命令、两个只含 `ramdisk` 的压缩包、`SHA256SUMS` 和 `ramdisk.rb`。最低部署版本设为 macOS 12.0。交叉编译成功不能代替目标机上的实际挂载验证。首次发布前，建议在隔离的测试 Mac 上验证安装、重启登录、双盘启停、升级和卸载。
+
+## 发布
+
+在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，运行 `cargo check --workspace` 同步 `Cargo.lock`。可在 `docs/releases/v<版本号>.md` 编写发布说明，缺省时由 GitHub 自动生成。提交并推送经过验证的版本修改。标签必须为 `v` 加完整版本号。
+
+例如发布 1.0.0 时，在待发布提交上执行以下命令。
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+[GitHub Actions 工作流](.github/workflows/ci.yml) 在两个架构上检查格式、Clippy、测试与 CLI。版本标签通过检查后，工作流会构建并校验两个发布包，将它们与校验文件、配方一起发布到 GitHub Release。
+
+如需自动同步配方，请创建公开仓库 `SaberWang8023/homebrew-tap` 并初始化默认分支。为该仓库单独创建拥有 `Contents: Read and write` 权限的 Fine-grained PAT，确认默认分支允许该身份直接更新配方。在主仓库的 Actions Secrets 中保存为 `HOMEBREW_TAP_TOKEN`，并将 Actions 变量 `HOMEBREW_TAP_ENABLED` 设为 `true`。此后发版会同步更新 Tap 的 `Formula/ramdisk.rb`。若仅 Tap 更新失败，修复后重新运行失败的任务即可。
+
+若升级后发现问题，可从之前的可信 Release 取回匹配架构的程序，先确认配置和运行记录兼容，再执行该版本的 `setup`。若无法确认兼容性，先用当前版本保存数据、停止内存盘并卸载，不要让旧程序直接接管挂载。
