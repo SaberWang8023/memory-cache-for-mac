@@ -1,12 +1,10 @@
-use crate::system::{App, atomic, confirm, elevate, protected, read};
+use crate::disk::DiskKind;
+use crate::system::{App, atomic, confirm, elevate, protected_file, read};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{env, fs, io::Write, process::Command};
 
-pub const TMP: usize = 0;
-pub const APFS: usize = 1;
-pub const NAMES: [&str; 2] = ["tmpfs", "apfs"];
 const TEMPLATE: &str = include_str!("../config/config.example.toml");
 // APFS 至少需要 8 MiB，整 MiB 配置还要为 GPT 和分区对齐留出空间。
 const MIN_APFS_MIB: u64 = 9;
@@ -46,8 +44,18 @@ struct Input {
 
 pub struct Config {
     pub level: Level,
-    pub disks: [Disk; 2],
+    tmpfs: Disk,
+    apfs: Disk,
     pub limit: u64,
+}
+
+impl Config {
+    pub fn disk(&self, kind: DiskKind) -> &Disk {
+        match kind {
+            DiskKind::Tmpfs => &self.tmpfs,
+            DiskKind::Apfs => &self.apfs,
+        }
+    }
 }
 
 pub fn capacity(total: u64, limit: u64) -> Result<()> {
@@ -96,19 +104,9 @@ pub fn relative(path: &str) -> Result<()> {
     Ok(())
 }
 
-impl App {
-    pub fn template(&self) -> String {
-        if self.tmpfs {
-            TEMPLATE.into()
-        } else {
-            TEMPLATE
-                .replace("[tmpfs]\nenabled = true", "[tmpfs]\nenabled = false")
-                .replace("[apfs]\nenabled = false", "[apfs]\nenabled = true")
-        }
-    }
-
-    pub fn parse(&self, raw: &[u8], check: bool) -> Result<Config> {
-        let mut defaults: toml::Table = toml::from_str(&self.template())?;
+impl Input {
+    fn decode(raw: &[u8], template: &str) -> Result<Self> {
+        let mut defaults: toml::Table = toml::from_str(template)?;
         let input: toml::Table =
             toml::from_str(std::str::from_utf8(raw)?).context("Invalid TOML syntax")?;
         for (key, value) in input {
@@ -120,62 +118,103 @@ impl App {
                 defaults.insert(key, value);
             }
         }
-        let input: Input = defaults
+        defaults
             .try_into()
-            .context("Invalid configuration field or value type")?;
-        let mut disks = [input.tmpfs, input.apfs];
+            .context("Invalid configuration field or value type")
+    }
+
+    fn resolve(
+        self,
+        supports_tmpfs: bool,
+        home: &str,
+        volumes: &str,
+        memory: u64,
+    ) -> Result<Config> {
+        let (mut tmpfs, mut apfs) = (self.tmpfs, self.apfs);
         ensure!(
-            disks[TMP].volume_name.is_none() && disks[APFS].mount_point.is_none(),
+            tmpfs.volume_name.is_none() && apfs.mount_point.is_none(),
             "Use mount_point for tmpfs and volume_name for apfs"
         );
         ensure!(
-            self.tmpfs || !disks[TMP].enabled,
+            supports_tmpfs || !tmpfs.enabled,
             "Enabling tmpfs requires mount_tmpfs"
         );
-        let memory = self.sysctl("hw.memsize")?.parse::<u64>()?;
         ensure!(
             memory > 0,
             "Could not determine the amount of physical memory"
         );
-        let limit = memory >> 21;
+        let limit = memory / 2 / (1024 * 1024);
         let mut total = 0;
-        for (i, d) in disks.iter_mut().enumerate() {
-            let name = NAMES[i];
-            d.path = if i == TMP {
-                let path = d.mount_point.as_deref().context("Missing mount_point")?;
+        for (kind, disk, base) in [
+            (DiskKind::Tmpfs, &mut tmpfs, home),
+            (DiskKind::Apfs, &mut apfs, volumes),
+        ] {
+            let name = kind.name();
+            disk.path = if kind == DiskKind::Tmpfs {
+                let path = disk.mount_point.as_deref().context("Missing mount_point")?;
                 if let Some(rel) = path.strip_prefix("~/") {
-                    format!("{}/{rel}", self.home)
+                    format!("{}/{rel}", home)
                 } else {
                     path.into()
                 }
             } else {
-                let vol = d.volume_name.as_deref().context("Missing volume_name")?;
-                format!("{}/{vol}", self.volumes)
+                let vol = disk.volume_name.as_deref().context("Missing volume_name")?;
+                format!("{}/{vol}", volumes)
             };
-            self.check_mount(i, &d.path, check && d.enabled)?;
-            for dir in &d.directories {
+            kind.relative_mount(base, &disk.path)?;
+            for dir in &disk.directories {
                 relative(dir).with_context(|| format!("Invalid entry in {name}.directories"))?;
                 ensure!(
-                    d.path.len() + 1 + dir.len() < 1024,
+                    disk.path.len() + 1 + dir.len() < 1024,
                     "Directory path is too long"
                 );
             }
-            d.mib =
-                size(&d.size, memory).with_context(|| format!("Invalid value for {name}.size"))?;
-            if d.enabled {
+            disk.mib = size(&disk.size, memory)
+                .with_context(|| format!("Invalid value for {name}.size"))?;
+            if disk.enabled {
                 ensure!(
-                    i != APFS || d.mib >= MIN_APFS_MIB,
+                    kind != DiskKind::Apfs || disk.mib >= MIN_APFS_MIB,
                     "apfs.size must be at least {MIN_APFS_MIB} MiB to accommodate the GUID partition table"
                 );
-                total += d.mib;
+                total += disk.mib;
             }
         }
         capacity(total, limit)?;
         Ok(Config {
-            disks,
-            level: input.log_level,
+            tmpfs,
+            apfs,
+            level: self.log_level,
             limit,
         })
+    }
+}
+
+impl App {
+    pub fn template(&self) -> String {
+        if self.tmpfs {
+            TEMPLATE.into()
+        } else {
+            TEMPLATE
+                .replace("[tmpfs]\nenabled = true", "[tmpfs]\nenabled = false")
+                .replace("[apfs]\nenabled = false", "[apfs]\nenabled = true")
+        }
+    }
+
+    pub fn parse(&self, raw: &[u8]) -> Result<Config> {
+        let input = Input::decode(raw, &self.template())?;
+        let memory = self.sysctl("hw.memsize")?.parse::<u64>()?;
+        input.resolve(self.tmpfs, &self.home, &self.volumes, memory)
+    }
+
+    pub fn validate(&self, raw: &[u8]) -> Result<Config> {
+        let config = self.parse(raw)?;
+        for kind in DiskKind::ALL {
+            let disk = config.disk(kind);
+            if disk.enabled {
+                self.check_mount(kind, &disk.path)?;
+            }
+        }
+        Ok(config)
     }
 
     pub fn config_path(&self) -> String {
@@ -184,12 +223,12 @@ impl App {
 
     pub fn raw(&self) -> Result<Vec<u8>> {
         let path = self.config_path();
-        protected(&path, false)?;
+        protected_file(&path)?;
         read(&path, 1024 * 1024)
     }
 
-    pub fn load(&self, check: bool) -> Result<Config> {
-        self.parse(&self.raw()?, check)
+    pub fn load(&self) -> Result<Config> {
+        self.parse(&self.raw()?)
     }
 
     pub fn save(&self, expected: &str, data: &[u8]) -> Result<()> {
@@ -207,8 +246,8 @@ impl App {
             data.len() <= 1024 * 1024,
             "The configuration file exceeds 1 MiB"
         );
-        self.parse(data, true)?;
-        let suffix = if self.parse(&old, false).is_ok() {
+        self.validate(data)?;
+        let suffix = if self.parse(&old).is_ok() {
             "bak"
         } else {
             "invalid"
@@ -242,7 +281,7 @@ impl App {
                 if bytes == old {
                     return Ok(());
                 }
-                match self.parse(&bytes, true) {
+                match self.validate(&bytes) {
                     Ok(_) => break bytes,
                     Err(e) => {
                         eprintln!("Invalid configuration: {e:#}");

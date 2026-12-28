@@ -1,4 +1,4 @@
-use crate::config::{Level, TMP, relative};
+use crate::config::Level;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
@@ -9,6 +9,17 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAs {
+    Current,
+    InstallationOwner,
+}
+
+enum MissingDir {
+    Create,
+    Allow,
+}
 
 pub const BASE: &str = "/Library/Application Support/Ramdisk";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,18 +38,21 @@ pub fn confirm(message: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn protected(path: &str, dir: bool) -> Result<()> {
+pub fn protected_file(path: &str) -> Result<()> {
+    protected(path, |metadata| metadata.is_file() && metadata.nlink() == 1)
+}
+
+fn protected_dir(path: &str) -> Result<()> {
+    protected(path, fs::Metadata::is_dir)
+}
+
+fn protected(path: &str, valid_type: impl FnOnce(&fs::Metadata) -> bool) -> Result<()> {
     let m = fs::symlink_metadata(path).with_context(|| {
         format!("Could not read {path}. Check that 'ramdisk setup' completed successfully")
     })?;
     let owner = if cfg!(test) { uid() } else { 0 };
     ensure!(
-        (if dir {
-            m.is_dir()
-        } else {
-            m.is_file() && m.nlink() == 1
-        }) && m.uid() == owner
-            && m.mode() & 0o022 == 0,
+        valid_type(&m) && m.uid() == owner && m.mode() & 0o022 == 0,
         "{path} must be owned by root, must not be a link, and must not be writable by the group or other users"
     );
     Ok(())
@@ -126,6 +140,17 @@ pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()>
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct CommandExit(pub i32);
+
+impl std::fmt::Display for CommandExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit code {}", self.0)
+    }
+}
+
+impl std::error::Error for CommandExit {}
+
 fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -141,18 +166,22 @@ fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
         child.stdin.take().unwrap().write_all(bytes)?;
     }
     let out = child.wait_with_output()?;
-    ensure!(
-        out.status.success(),
-        "{cmd:?} failed ({}) {} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim(),
-        String::from_utf8_lossy(&out.stdout).trim()
-    );
+    if !out.status.success() {
+        let message = format!(
+            "{cmd:?} failed: {} {}",
+            String::from_utf8_lossy(&out.stderr).trim(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        );
+        if let Some(code) = out.status.code() {
+            return Err(CommandExit(code)).context(message);
+        }
+        bail!("{message} ({})", out.status);
+    }
     Ok(out.stdout)
 }
 
 #[cfg(test)]
-pub type Mock = Box<dyn Fn(bool, &str, &[&str]) -> Result<Vec<u8>>>;
+pub type Mock = Box<dyn Fn(RunAs, &str, &[&str]) -> Result<Vec<u8>>>;
 
 pub struct App {
     pub admin: bool,
@@ -169,7 +198,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(setup: bool) -> Result<Self> {
+    pub fn for_setup() -> Result<Self> {
+        Self::new(true)
+    }
+
+    pub fn installed() -> Result<Self> {
+        Self::new(false)
+    }
+
+    fn new(setup: bool) -> Result<Self> {
         let admin = uid() == 0;
         let actor = if admin {
             env::var("SUDO_UID")
@@ -188,8 +225,8 @@ impl App {
             );
             actor
         } else {
-            protected(BASE, true)?;
-            protected(&owner, false)?;
+            protected_dir(BASE)?;
+            protected_file(&owner)?;
             let id = fs::read_to_string(&owner)?.trim().parse::<u32>()?;
             ensure!(
                 id != 0 && (actor == 0 || actor == id),
@@ -211,13 +248,13 @@ impl App {
             #[cfg(test)]
             mock: Box::new(|_, _, _| bail!("测试中禁止执行系统命令")),
         };
-        let name = app.run(false, "/usr/bin/id", &["-nu", &target.to_string()])?;
+        let name = app.run(RunAs::Current, "/usr/bin/id", &["-nu", &target.to_string()])?;
         ensure!(
             !name.contains('/') && !name.starts_with('-') && !name.is_empty(),
             "Invalid account name"
         );
         let info = app.run(
-            false,
+            RunAs::Current,
             "/usr/bin/dscl",
             &[
                 ".",
@@ -249,7 +286,7 @@ impl App {
     }
 
     pub fn lock(&self) -> Result<File> {
-        protected(&self.base, true)?;
+        protected_dir(&self.base)?;
         let file = File::open(&self.base)?;
         let start = Instant::now();
         loop {
@@ -263,19 +300,19 @@ impl App {
         }
     }
 
-    pub fn bytes(&self, user: bool, program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    pub fn bytes(&self, run_as: RunAs, program: &str, args: &[&str]) -> Result<Vec<u8>> {
         #[cfg(test)]
         {
-            (self.mock)(user, program, args)
+            (self.mock)(run_as, program, args)
         }
         #[cfg(not(test))]
         {
-            output(self.command(user, program, args), None)
+            output(self.command(run_as, program, args), None)
         }
     }
 
-    fn command(&self, user: bool, program: &str, args: &[&str]) -> Command {
-        let mut cmd = if user && self.admin {
+    fn command(&self, run_as: RunAs, program: &str, args: &[&str]) -> Command {
+        let mut cmd = if run_as == RunAs::InstallationOwner && self.admin {
             let mut cmd = Command::new("/usr/bin/sudo");
             cmd.args(["-n", "-H", "-u", &format!("#{}", self.uid), "--", program]);
             cmd
@@ -292,24 +329,24 @@ impl App {
         cmd
     }
 
-    pub fn run(&self, user: bool, program: &str, args: &[&str]) -> Result<String> {
-        Ok(String::from_utf8(self.bytes(user, program, args)?)?
+    pub fn run(&self, run_as: RunAs, program: &str, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.bytes(run_as, program, args)?)?
             .trim_end_matches('\n')
             .to_owned())
     }
 
     pub fn sysctl(&self, name: &str) -> Result<String> {
-        let value = self.run(false, "/usr/sbin/sysctl", &["-n", name])?;
+        let value = self.run(RunAs::Current, "/usr/sbin/sysctl", &["-n", name])?;
         ensure!(!value.is_empty(), "Could not read {name}");
         Ok(value)
     }
 
-    pub fn write(&self, user: bool, path: &str, data: &[u8], mode: u32) -> Result<()> {
-        if user && self.admin && !cfg!(test) {
+    pub fn write(&self, run_as: RunAs, path: &str, data: &[u8], mode: u32) -> Result<()> {
+        if run_as == RunAs::InstallationOwner && self.admin && !cfg!(test) {
             // 仅在降权后的子进程中打开用户可写目录。
             let exe = self.binary();
-            protected(&exe, false)?;
-            let cmd = self.command(true, &exe, &["_write", path]);
+            protected_file(&exe)?;
+            let cmd = self.command(RunAs::InstallationOwner, &exe, &["_write", path]);
             output(cmd, Some(data))?;
         } else {
             atomic(path, data, mode)?;
@@ -317,35 +354,27 @@ impl App {
         Ok(())
     }
 
-    pub fn remove(&self, user: bool, path: &str) -> Result<()> {
+    pub fn remove(&self, run_as: RunAs, path: &str) -> Result<()> {
         if !exists(path)? {
             return Ok(());
         }
-        if user && self.admin && !cfg!(test) {
-            self.run(true, "/bin/rm", &["-f", path])?;
+        if run_as == RunAs::InstallationOwner && self.admin && !cfg!(test) {
+            self.run(RunAs::InstallationOwner, "/bin/rm", &["-f", path])?;
         } else {
             fs::remove_file(path)?;
         }
         Ok(())
     }
 
-    pub fn check_mount(&self, i: usize, path: &str, check: bool) -> Result<()> {
-        let base = if i == TMP { &self.home } else { &self.volumes };
-        let rel = path
-            .strip_prefix(&format!("{base}/"))
-            .with_context(|| format!("The mount point must be under {base}"))?;
-        relative(rel)?;
-        ensure!(
-            path.len() < 1024 && (i == TMP || (!rel.contains('/') && !rel.starts_with('-'))),
-            "Invalid mount path or volume name: {path}"
-        );
-        if check {
-            self.dirs(base, rel, false)?;
-        }
-        Ok(())
+    pub fn create_dirs(&self, base: &str, sub: &str) -> Result<()> {
+        self.walk_dirs(base, sub, MissingDir::Create)
     }
 
-    pub fn dirs(&self, base: &str, sub: &str, create: bool) -> Result<()> {
+    pub fn check_dirs(&self, base: &str, sub: &str) -> Result<()> {
+        self.walk_dirs(base, sub, MissingDir::Allow)
+    }
+
+    fn walk_dirs(&self, base: &str, sub: &str, missing: MissingDir) -> Result<()> {
         ensure!(
             fs::symlink_metadata(base)?.is_dir(),
             "Invalid base directory: {base}"
@@ -355,10 +384,14 @@ impl App {
             path.push('/');
             path.push_str(part);
             if !exists(&path)? {
-                if !create {
+                if matches!(missing, MissingDir::Allow) {
                     return Ok(());
                 }
-                self.run(true, "/bin/mkdir", &["-m", "700", &path])?;
+                self.run(
+                    RunAs::InstallationOwner,
+                    "/bin/mkdir",
+                    &["-m", "700", &path],
+                )?;
             }
             ensure!(
                 fs::symlink_metadata(&path)?.is_dir(),

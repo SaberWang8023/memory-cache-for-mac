@@ -1,0 +1,145 @@
+use crate::system::{self, App, VERSION, atomic, elevate, protected_file, uid};
+use crate::{
+    disk::DiskKind,
+    manager::{Action, ManageOutcome, Request},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env, fs,
+    io::{self, Read},
+};
+
+const HELP: &str = "Usage:
+  ramdisk setup                         Install or update the system services
+  ramdisk config [--reset]              Edit the configuration or restore defaults
+  ramdisk validate                      Validate the configuration
+  ramdisk status [tmpfs|apfs]           Show disk status
+  ramdisk start [tmpfs|apfs]            Start enabled disks
+  ramdisk stop [tmpfs|apfs] [--yes]     Stop disks and erase all their data
+  ramdisk restart [tmpfs|apfs] [--yes]  Recreate disks and erase all their data
+  ramdisk uninstall [--purge]           Remove services and optionally erase settings
+  ramdisk --version                     Show the version";
+
+fn stdin_bytes() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1024 * 1024, "Input exceeds 1 MiB");
+    Ok(bytes)
+}
+
+impl Request {
+    pub fn parse(args: &[&str]) -> Result<Self> {
+        let Some((&command, options)) = args.split_first() else {
+            bail!(HELP)
+        };
+        let action = match command {
+            "start" => Action::Start,
+            "stop" => Action::Stop,
+            "restart" => Action::Restart,
+            "status" => Action::Status,
+            "_auto" => Action::Auto,
+            _ => bail!("Invalid command or arguments.\n\n{HELP}"),
+        };
+        let mut target = None;
+        let mut yes = false;
+        for arg in options {
+            if *arg == "--yes" && !yes && matches!(action, Action::Stop | Action::Restart) {
+                yes = true;
+            } else if let Some(kind) = DiskKind::ALL.into_iter().find(|kind| kind.name() == *arg)
+                && target.is_none()
+            {
+                target = Some(kind);
+            } else {
+                bail!("Invalid argument {arg:?} for 'ramdisk {command}'.\n\n{HELP}");
+            }
+        }
+        ensure!(
+            action != Action::Auto || target.is_some(),
+            "No disk specified for automatic startup.\n\n{HELP}"
+        );
+        Ok(Self {
+            action,
+            target,
+            yes,
+        })
+    }
+}
+
+pub fn run(args: &[&str]) -> Result<()> {
+    let request = match args {
+        [] | ["--help" | "-h" | "help"] => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("ramdisk {VERSION}");
+            return Ok(());
+        }
+        ["_write", path] if uid() != 0 => return atomic(path, &stdin_bytes()?, 0o644),
+        ["setup"] if uid() != 0 => {
+            return elevate(
+                env::current_exe()?
+                    .canonicalize()?
+                    .to_str()
+                    .context("Invalid executable path")?,
+                args,
+                None,
+            );
+        }
+        ["setup"] => return App::for_setup()?.install(),
+        ["config"]
+        | ["config", "--reset"]
+        | ["validate"]
+        | ["uninstall"]
+        | ["uninstall", "--purge"]
+        | ["_save", _] => None,
+        _ => Some(Request::parse(args)?),
+    };
+    let mut app = App::installed()?;
+    let binary = app.binary();
+    let uninstall = args[0] == "uninstall";
+    if !uninstall || system::exists(&binary)? {
+        protected_file(&binary)?;
+        if fs::read_to_string(format!("{}/version", app.base))
+            .ok()
+            .as_deref()
+            != Some(VERSION)
+        {
+            eprintln!(
+                "The installed version differs from the CLI version. Run 'ramdisk setup' to update it."
+            );
+            ensure!(
+                matches!(args[0], "status" | "stop" | "uninstall" | "validate"),
+                "Update the installed version first"
+            );
+        }
+    }
+    match args {
+        ["uninstall", ..] if !app.admin => {
+            let exe = if system::exists(&binary)? {
+                binary
+            } else {
+                env::current_exe()?
+                    .to_str()
+                    .context("Invalid executable path")?
+                    .into()
+            };
+            elevate(&exe, args, None)
+        }
+        ["uninstall", ..] => app.uninstall(args.len() == 2),
+        ["config", ..] => app.edit(args.len() == 2),
+        ["_save", hash] => app.save(hash, &stdin_bytes()?),
+        ["validate"] => {
+            app.validate(&app.raw()?)?;
+            println!("The configuration is valid.");
+            Ok(())
+        }
+        _ => {
+            let request = request.context("Missing disk command")?;
+            if app.manage(request)? == ManageOutcome::NeedsAdmin {
+                return elevate(&binary, args, None);
+            }
+            Ok(())
+        }
+    }
+}

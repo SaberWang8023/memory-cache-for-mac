@@ -1,6 +1,6 @@
 use crate::{
-    config::{APFS, NAMES, TMP},
-    system::{App, VERSION, atomic, exists, protected, read},
+    disk::DiskKind,
+    system::{App, CommandExit, RunAs, VERSION, atomic, exists, protected_file, read},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,7 +13,15 @@ use std::{
 const LABEL: &str = "com.saberwang8023.ramdisk";
 const LAUNCH: &str = "/bin/launchctl";
 
+#[derive(Clone, Copy, PartialEq)]
+enum ServiceState {
+    Loaded,
+    Missing,
+    Offline,
+}
+
 struct Service {
+    kind: DiskKind,
     domain: String,
     file: String,
     logs: String,
@@ -23,24 +31,24 @@ impl Service {
     fn key(&self) -> String {
         format!("{}/{LABEL}", self.domain)
     }
-    fn log(&self, err: bool) -> String {
-        format!(
-            "{}/{}.{}log",
-            self.logs,
-            LABEL,
-            if err { "err." } else { "" }
-        )
+    fn stdout_log(&self) -> String {
+        format!("{}/{LABEL}.log", self.logs)
     }
-    fn xml(&self, exe: &str, i: usize) -> Result<Vec<u8>> {
+
+    fn stderr_log(&self) -> String {
+        format!("{}/{LABEL}.err.log", self.logs)
+    }
+
+    fn xml(&self, exe: &str) -> Result<Vec<u8>> {
         let mut dict = plist::Dictionary::new();
         dict.insert("Label".into(), LABEL.into());
         dict.insert("RunAtLoad".into(), true.into());
         dict.insert(
             "ProgramArguments".into(),
-            plist::Value::Array(vec![exe.into(), "_auto".into(), NAMES[i].into()]),
+            plist::Value::Array(vec![exe.into(), "_auto".into(), self.kind.name().into()]),
         );
-        dict.insert("StandardOutPath".into(), self.log(false).into());
-        dict.insert("StandardErrorPath".into(), self.log(true).into());
+        dict.insert("StandardOutPath".into(), self.stdout_log().into());
+        dict.insert("StandardErrorPath".into(), self.stderr_log().into());
         let mut bytes = Vec::new();
         plist::to_writer_xml(&mut bytes, &dict)?;
         Ok(bytes)
@@ -49,7 +57,7 @@ impl Service {
 
 struct Backup {
     path: String,
-    user: bool,
+    run_as: RunAs,
     data: Option<Vec<u8>>,
     mode: u32,
 }
@@ -58,11 +66,13 @@ impl App {
     fn services(&self) -> [Service; 2] {
         [
             Service {
+                kind: DiskKind::Tmpfs,
                 domain: "system".into(),
                 file: format!("{}/LaunchDaemons/{LABEL}.plist", self.library),
                 logs: format!("{}/Logs", self.library),
             },
             Service {
+                kind: DiskKind::Apfs,
                 domain: format!("gui/{}", self.uid),
                 file: format!("{}/Library/LaunchAgents/{LABEL}.plist", self.home),
                 logs: format!("{}/Library/Logs", self.home),
@@ -72,7 +82,7 @@ impl App {
 
     fn verify_owner(&self) -> Result<()> {
         let path = format!("{}/owner.uid", self.base);
-        protected(&path, false)?;
+        protected_file(&path)?;
         ensure!(
             fs::read_to_string(path)?.trim() == self.uid.to_string(),
             "The installation belongs to a different user"
@@ -104,7 +114,7 @@ impl App {
             atomic(&config, self.template().as_bytes(), 0o644)?;
         }
         // 文件归属和读取错误仍须中止安装。内容损坏时先部署用于修复配置的系统副本。
-        let validation = self.parse(&self.raw()?, false);
+        let validation = self.parse(&self.raw()?);
         let user = format!("{}/user", self.base);
         if !exists(&user)? {
             fs::create_dir(&user)?;
@@ -116,8 +126,8 @@ impl App {
             info.is_dir() && info.uid() == self.uid && info.mode() & 0o022 == 0,
             "Unsafe user state directory"
         );
-        self.dirs(&self.home, "Library/LaunchAgents", true)?;
-        self.dirs(&self.home, "Library/Logs", true)?;
+        self.create_dirs(&self.home, "Library/LaunchAgents")?;
+        self.create_dirs(&self.home, "Library/Logs")?;
         let binary = read(env::current_exe()?.canonicalize()?, 128 << 20)?;
         self.deploy(&binary, validation.is_ok())?;
         if let Err(e) = validation {
@@ -132,104 +142,149 @@ impl App {
         Ok(())
     }
 
-    fn online(&self, s: &Service) -> bool {
-        s.domain == "system" || self.run(false, LAUNCH, &["print", &s.domain]).is_ok()
+    fn service_state(&self, service: &Service) -> Result<ServiceState> {
+        match self.bytes(RunAs::Current, LAUNCH, &["print", &service.key()]) {
+            Ok(_) => Ok(ServiceState::Loaded),
+            // launchctl print 用 113 表示服务不存在，112 表示目标域不存在。
+            Err(error) => match error.downcast_ref::<CommandExit>() {
+                Some(CommandExit(113)) => Ok(ServiceState::Missing),
+                Some(CommandExit(112)) if service.kind == DiskKind::Apfs => {
+                    Ok(ServiceState::Offline)
+                }
+                _ => Err(error).with_context(|| format!("Could not query {}", service.key())),
+            },
+        }
     }
 
-    fn loaded(&self, s: &Service) -> bool {
-        self.run(false, LAUNCH, &["print", &s.key()]).is_ok()
+    fn service_states(&self) -> Result<Vec<(Service, ServiceState)>> {
+        self.services()
+            .into_iter()
+            .map(|service| {
+                let state = self.service_state(&service)?;
+                Ok((service, state))
+            })
+            .collect()
     }
 
-    fn bootstrap(&self, s: &Service) -> Result<()> {
-        self.run(false, LAUNCH, &["bootstrap", &s.domain, &s.file])?;
-        Ok(())
+    fn change_service(
+        &self,
+        service: &Service,
+        args: &[&str],
+        on_success: ServiceState,
+    ) -> Result<ServiceState> {
+        match self.run(RunAs::Current, LAUNCH, args) {
+            Ok(_) => Ok(on_success),
+            // 查询和执行之间也可能退出登录。只有确认图形会话已离线才跳过。
+            Err(_)
+                if service.kind == DiskKind::Apfs
+                    && matches!(self.service_state(service), Ok(ServiceState::Offline)) =>
+            {
+                Ok(ServiceState::Offline)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    fn bootout(&self, s: &Service) -> Result<()> {
-        self.run(false, LAUNCH, &["bootout", &s.key()])?;
-        Ok(())
+    fn bootstrap(&self, service: &Service) -> Result<ServiceState> {
+        if service.kind == DiskKind::Apfs && self.service_state(service)? == ServiceState::Offline {
+            return Ok(ServiceState::Offline);
+        }
+        self.change_service(
+            service,
+            &["bootstrap", &service.domain, &service.file],
+            ServiceState::Loaded,
+        )
+    }
+
+    fn bootout(&self, service: &Service) -> Result<ServiceState> {
+        self.change_service(service, &["bootout", &service.key()], ServiceState::Missing)
     }
 
     fn deploy(&self, binary: &[u8], activate: bool) -> Result<()> {
-        let services = self.services();
+        let services = self.service_states()?;
         let exe = self.binary();
         let mut backups = Vec::new();
         let mut stopped = Vec::new();
         let mut started = Vec::new();
         let fresh = !exists(&exe)?;
-        let mut replace = |path: String, user: bool, data: &[u8], mode: u32| -> Result<()> {
+        let mut replace = |path: String, run_as: RunAs, data: &[u8], mode: u32| -> Result<()> {
             let old = if exists(&path)? {
-                if !user {
-                    protected(&path, false)?;
-                }
-                Some(if user {
-                    crate::system::read_user(&path, 1024 * 1024, self.uid)?
-                } else {
-                    read(&path, 128 << 20)?
+                Some(match run_as {
+                    RunAs::Current => {
+                        protected_file(&path)?;
+                        read(&path, 128 << 20)?
+                    }
+                    RunAs::InstallationOwner => {
+                        crate::system::read_user(&path, 1024 * 1024, self.uid)?
+                    }
                 })
             } else {
                 None
             };
-            self.write(user, &path, data, mode)?;
+            self.write(run_as, &path, data, mode)?;
             backups.push(Backup {
                 path,
-                user,
+                run_as,
                 data: old,
                 mode,
             });
             Ok(())
         };
         let result = (|| -> Result<()> {
-            for (i, s) in services.iter().enumerate() {
+            for (service, state) in &services {
                 if fresh {
                     ensure!(
-                        !exists(&s.file)? && !self.loaded(s),
+                        !exists(&service.file)? && *state != ServiceState::Loaded,
                         "Refusing to take over an existing service: {}",
-                        s.file
+                        service.file
                     );
                 }
-                if self.online(s) && self.loaded(s) {
-                    self.bootout(s)?;
-                    stopped.push(i);
+                if *state == ServiceState::Loaded && self.bootout(service)? == ServiceState::Missing
+                {
+                    stopped.push(service);
                 }
             }
-            replace(exe.clone(), false, binary, 0o755)?;
+            replace(exe.clone(), RunAs::Current, binary, 0o755)?;
             replace(
                 format!("{}/version", self.base),
-                false,
+                RunAs::Current,
                 VERSION.as_bytes(),
                 0o644,
             )?;
-            for (i, s) in services.iter().enumerate() {
-                replace(s.file.clone(), i == APFS, &s.xml(&exe, i)?, 0o644)?;
+            for (service, _) in &services {
+                replace(
+                    service.file.clone(),
+                    service.kind.run_as(),
+                    &service.xml(&exe)?,
+                    0o644,
+                )?;
             }
-            for (i, s) in services.iter().enumerate() {
-                if activate && self.online(s) {
-                    self.bootstrap(s)?;
-                    started.push(i);
+            for (service, _) in &services {
+                if activate && self.bootstrap(service)? == ServiceState::Loaded {
+                    started.push(service);
                 }
             }
             Ok(())
         })();
         if let Err(error) = result {
             let mut errors = Vec::new();
-            let mut restore = |r: Result<()>| {
-                if let Err(e) = r {
+            let mut restore = |result: Result<()>| {
+                if let Err(e) = result {
                     errors.push(format!("{e:#}"));
                 }
             };
-            for i in started {
-                restore(self.bootout(&services[i]));
+            for service in started {
+                restore(self.bootout(service).map(|_| ()));
             }
-            for b in backups.into_iter().rev() {
-                restore(if let Some(bytes) = b.data {
-                    self.write(b.user, &b.path, &bytes, b.mode)
+            for backup in backups.into_iter().rev() {
+                restore(if let Some(bytes) = backup.data {
+                    self.write(backup.run_as, &backup.path, &bytes, backup.mode)
                 } else {
-                    self.remove(b.user, &b.path)
+                    self.remove(backup.run_as, &backup.path)
                 });
             }
-            for i in stopped {
-                restore(self.bootstrap(&services[i]));
+            for service in stopped {
+                restore(self.bootstrap(service).map(|_| ()));
             }
             if !errors.is_empty() {
                 bail!("{error:#}\nRollback was incomplete: {}", errors.join("\n"));
@@ -249,30 +304,31 @@ impl App {
         let _lock = self.lock()?;
         self.verify_owner()?;
         let boot = self.sysctl("kern.bootsessionuuid")?;
-        for (i, name) in NAMES.iter().enumerate() {
+        for kind in DiskKind::ALL {
+            let name = kind.name();
             ensure!(
-                self.current(i, &boot)?.is_none(),
+                self.current(kind, &boot)?.is_none(),
                 "{name} is still running. Run 'ramdisk stop' first."
             );
         }
-        let services = self.services();
         if exists(&self.binary())? {
-            for s in &services {
-                if self.online(s) && self.loaded(s) {
-                    self.bootout(s)?;
+            let services = self.service_states()?;
+            for (service, state) in &services {
+                if *state == ServiceState::Loaded {
+                    self.bootout(service)?;
                 }
             }
-            for (i, s) in services.iter().enumerate() {
-                for file in [&s.file, &s.log(false), &s.log(true)] {
-                    self.remove(i != TMP, file)?;
+            for (service, _) in &services {
+                for file in [&service.file, &service.stdout_log(), &service.stderr_log()] {
+                    self.remove(service.kind.run_as(), file)?;
                 }
             }
         }
-        for i in [TMP, APFS] {
-            self.remove(i == APFS, &self.state_path(i))?;
+        for kind in DiskKind::ALL {
+            self.remove(kind.run_as(), &self.state_path(kind))?;
         }
-        self.remove(false, &format!("{}/version", self.base))?;
-        self.remove(false, &self.binary())?;
+        self.remove(RunAs::Current, &format!("{}/version", self.base))?;
+        self.remove(RunAs::Current, &self.binary())?;
         let user = format!("{}/user", self.base);
         if exists(&user)? && fs::read_dir(&user)?.next().is_none() {
             fs::remove_dir(user)?;
@@ -297,7 +353,7 @@ impl App {
                 );
             }
             for name in known {
-                self.remove(false, &format!("{}/{name}", self.base))?;
+                self.remove(RunAs::Current, &format!("{}/{name}", self.base))?;
             }
             fs::remove_dir(Path::new(&self.base))?;
             println!("Uninstalled ramdisk and removed the configuration and backups.");
