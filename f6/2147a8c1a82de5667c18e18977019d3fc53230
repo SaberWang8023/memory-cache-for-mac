@@ -1,0 +1,27 @@
+Cargo.toml
+  s_3315d20b347461::t_8d1d26f022099a 6
+README.md
+  s_3315d20b347461::t_8d1d26f022099a 41
+README.zh-CN.md
+  s_3315d20b347461::t_8d1d26f022099a 41
+docs/releases/v1.0.1.md
+  s_3315d20b347461::t_8d1d26f022099a 1-22
+Cargo.lock
+  s_3315d20b347461::t_6b4921825e9677 216,424
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f62147a8c1a82de5667c18e18977019d3fc53230",
+  "prompts": {},
+  "sessions": {
+    "s_3315d20b347461": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bd3a-f528-78c0-9e4e-ea67b3454630",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
