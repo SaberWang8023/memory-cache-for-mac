@@ -38,7 +38,7 @@ If the existing configuration is invalid, `setup` installs the system copy but s
 Download the archive for your Mac and the matching `SHA256SUMS` file from the same [GitHub release](https://github.com/SaberWang8023/ramdisk-for-mac/releases). Choose `aarch64` for Apple silicon or `x86_64` for Intel. Place both files in an empty directory and run the following commands there. Replace the Apple silicon archive name in the example with the name of your download.
 
 ```sh
-archive=ramdisk-v1.0.0-aarch64-apple-darwin.tar.gz
+archive=ramdisk-v1.0.1-aarch64-apple-darwin.tar.gz
 grep -F "  $archive" SHA256SUMS | shasum -a 256 -c - &&
   tar -xzf "$archive" &&
   codesign --verify --strict ./ramdisk &&
