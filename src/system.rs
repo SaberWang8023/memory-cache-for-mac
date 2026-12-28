@@ -20,16 +20,17 @@ pub fn uid() -> u32 {
 }
 
 pub fn confirm(message: &str) -> Result<()> {
-    eprintln!("{message} 输入 yes 确认，其他输入取消。");
+    eprintln!("{message} Type 'yes' to confirm. Any other input cancels the operation.");
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
-    ensure!(line.trim() == "yes", "操作已取消");
+    ensure!(line.trim() == "yes", "Operation canceled");
     Ok(())
 }
 
 pub fn protected(path: &str, dir: bool) -> Result<()> {
-    let m = fs::symlink_metadata(path)
-        .with_context(|| format!("无法读取 {path}，请检查 ramdisk setup"))?;
+    let m = fs::symlink_metadata(path).with_context(|| {
+        format!("Could not read {path}. Check that 'ramdisk setup' completed successfully")
+    })?;
     let owner = if cfg!(test) { uid() } else { 0 };
     ensure!(
         (if dir {
@@ -38,7 +39,7 @@ pub fn protected(path: &str, dir: bool) -> Result<()> {
             m.is_file() && m.nlink() == 1
         }) && m.uid() == owner
             && m.mode() & 0o022 == 0,
-        "要求 root 持有、组和其他用户不可写且不能为链接 {path}"
+        "{path} must be owned by root, must not be a link, and must not be writable by the group or other users"
     );
     Ok(())
 }
@@ -72,12 +73,16 @@ fn read_checked(path: &Path, max: u64, owner: Option<u32>) -> Result<Vec<u8>> {
     let meta = f.metadata()?;
     ensure!(
         meta.is_file() && owner.is_none_or(|id| meta.uid() == id && meta.nlink() == 1),
-        "文件类型、链接或归属不安全 {}",
+        "Unsafe file type, link count, or ownership for {}",
         path.display()
     );
     let mut bytes = Vec::new();
     f.take(max + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= max, "文件过大 {}", path.display());
+    ensure!(
+        bytes.len() as u64 <= max,
+        "File exceeds {max} bytes: {}",
+        path.display()
+    );
     Ok(bytes)
 }
 
@@ -85,11 +90,14 @@ pub fn atomic(path: &str, data: &[u8], mode: u32) -> Result<()> {
     if exists(path)? {
         ensure!(
             fs::symlink_metadata(path)?.is_file(),
-            "拒绝替换非普通文件 {path}"
+            "Refusing to replace {path} because it is not a regular file"
         );
     }
-    let mut temp =
-        tempfile::NamedTempFile::new_in(Path::new(path).parent().context("目标路径无效")?)?;
+    let mut temp = tempfile::NamedTempFile::new_in(
+        Path::new(path)
+            .parent()
+            .context("Invalid destination path")?,
+    )?;
     temp.write_all(data)?;
     if uid() == 0 {
         std::os::unix::fs::fchown(temp.as_file(), None, Some(0))?;
@@ -111,7 +119,10 @@ pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()>
     if let Some(data) = input {
         child.stdin.take().unwrap().write_all(data)?;
     }
-    ensure!(child.wait()?.success(), "管理员操作未完成");
+    ensure!(
+        child.wait()?.success(),
+        "The administrative operation did not complete"
+    );
     Ok(())
 }
 
@@ -123,14 +134,16 @@ fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| format!("无法启动 {cmd:?}"))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not launch {cmd:?}"))?;
     if let Some(bytes) = input {
         child.stdin.take().unwrap().write_all(bytes)?;
     }
     let out = child.wait_with_output()?;
     ensure!(
         out.status.success(),
-        "{cmd:?} 执行失败，{} {} {}",
+        "{cmd:?} failed ({}) {} {}",
         out.status,
         String::from_utf8_lossy(&out.stderr).trim(),
         String::from_utf8_lossy(&out.stdout).trim()
@@ -169,7 +182,10 @@ impl App {
         };
         let owner = format!("{BASE}/owner.uid");
         let target = if setup && !exists(&owner)? {
-            ensure!(actor != 0, "请用目标用户执行 ramdisk setup");
+            ensure!(
+                actor != 0,
+                "Run 'ramdisk setup' as the user who will manage the RAM disks"
+            );
             actor
         } else {
             protected(BASE, true)?;
@@ -177,7 +193,7 @@ impl App {
             let id = fs::read_to_string(&owner)?.trim().parse::<u32>()?;
             ensure!(
                 id != 0 && (actor == 0 || actor == id),
-                "只允许安装用户管理内存盘"
+                "Only the user who installed ramdisk can manage the RAM disks"
             );
             id
         };
@@ -198,7 +214,7 @@ impl App {
         let name = app.run(false, "/usr/bin/id", &["-nu", &target.to_string()])?;
         ensure!(
             !name.contains('/') && !name.starts_with('-') && !name.is_empty(),
-            "账户名无效"
+            "Invalid account name"
         );
         let info = app.run(
             false,
@@ -214,7 +230,7 @@ impl App {
         let field = |key: &str| {
             info.lines()
                 .find_map(|s| s.strip_prefix(key))
-                .context("无法读取账户信息")
+                .context("Could not read account information")
         };
         let home = field("NFSHomeDirectory: ")?;
         ensure!(
@@ -222,7 +238,7 @@ impl App {
                 && home.starts_with("/Users/")
                 && fs::canonicalize(home)? == Path::new(home)
                 && fs::metadata(home)?.uid() == target,
-            "目标用户或家目录无效"
+            "Invalid target user or home directory"
         );
         app.home = home.into();
         Ok(app)
@@ -242,7 +258,7 @@ impl App {
                 Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(30) => {
                     std::thread::sleep(Duration::from_millis(100))
                 }
-                Err(e) => bail!("管理锁不可用，请稍后再试，{e}"),
+                Err(e) => bail!("Could not acquire the ramdisk lock ({e}). Try again later."),
             }
         }
     }
@@ -284,7 +300,7 @@ impl App {
 
     pub fn sysctl(&self, name: &str) -> Result<String> {
         let value = self.run(false, "/usr/sbin/sysctl", &["-n", name])?;
-        ensure!(!value.is_empty(), "无法读取 {name}");
+        ensure!(!value.is_empty(), "Could not read {name}");
         Ok(value)
     }
 
@@ -317,11 +333,11 @@ impl App {
         let base = if i == TMP { &self.home } else { &self.volumes };
         let rel = path
             .strip_prefix(&format!("{base}/"))
-            .context("挂载点必须位于指定目录下")?;
+            .with_context(|| format!("The mount point must be under {base}"))?;
         relative(rel)?;
         ensure!(
             path.len() < 1024 && (i == TMP || (!rel.contains('/') && !rel.starts_with('-'))),
-            "挂载路径或卷名无效 {path}"
+            "Invalid mount path or volume name: {path}"
         );
         if check {
             self.dirs(base, rel, false)?;
@@ -330,7 +346,10 @@ impl App {
     }
 
     pub fn dirs(&self, base: &str, sub: &str, create: bool) -> Result<()> {
-        ensure!(fs::symlink_metadata(base)?.is_dir(), "根目录无效 {base}");
+        ensure!(
+            fs::symlink_metadata(base)?.is_dir(),
+            "Invalid base directory: {base}"
+        );
         let mut path = base.to_owned();
         for part in sub.split('/') {
             path.push('/');
@@ -343,7 +362,7 @@ impl App {
             }
             ensure!(
                 fs::symlink_metadata(&path)?.is_dir(),
-                "拒绝符号链接或非目录 {path}"
+                "Expected a directory at {path}. Symbolic links are not allowed"
             );
         }
         Ok(())

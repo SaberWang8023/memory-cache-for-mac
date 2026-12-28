@@ -15,23 +15,23 @@ use std::{
 };
 use system::{App, VERSION, atomic, confirm, elevate, protected, uid};
 
-const HELP: &str = "用法
-  ramdisk setup                         安装或更新系统服务
-  ramdisk config [--reset]              编辑或恢复默认配置
-  ramdisk validate                      校验配置
-  ramdisk status [tmpfs|apfs]           查看运行状态
-  ramdisk start [tmpfs|apfs]            启动已启用的盘
-  ramdisk stop [tmpfs|apfs] [--yes]     停止并丢弃盘内数据
-  ramdisk restart [tmpfs|apfs] [--yes]  重建并丢弃盘内数据
-  ramdisk uninstall [--purge]           卸载服务，可同时清除配置
-  ramdisk --version                     查看版本";
+const HELP: &str = "Usage:
+  ramdisk setup                         Install or update the system services
+  ramdisk config [--reset]              Edit the configuration or restore defaults
+  ramdisk validate                      Validate the configuration
+  ramdisk status [tmpfs|apfs]           Show disk status
+  ramdisk start [tmpfs|apfs]            Start enabled disks
+  ramdisk stop [tmpfs|apfs] [--yes]     Stop disks and erase all their data
+  ramdisk restart [tmpfs|apfs] [--yes]  Recreate disks and erase all their data
+  ramdisk uninstall [--purge]           Remove services and optionally erase settings
+  ramdisk --version                     Show the version";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match cli(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("错误：{e:#}");
+            eprintln!("Error: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -40,7 +40,7 @@ fn main() -> ExitCode {
 fn stdin_bytes() -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1024 * 1024, "输入数据过大");
+    ensure!(bytes.len() <= 1024 * 1024, "Input exceeds 1 MiB");
     Ok(bytes)
 }
 
@@ -66,10 +66,16 @@ impl<'a> Request<'a> {
             {
                 r.target = Some(i);
             } else {
-                bail!(HELP);
+                bail!(
+                    "Invalid argument {arg:?} for 'ramdisk {}'.\n\n{HELP}",
+                    r.action
+                );
             }
         }
-        ensure!(r.action != "_auto" || r.target.is_some(), HELP);
+        ensure!(
+            r.action != "_auto" || r.target.is_some(),
+            "No disk specified for automatic startup.\n\n{HELP}"
+        );
         Ok(r)
     }
 }
@@ -90,7 +96,7 @@ fn cli(args: &[&str]) -> Result<()> {
                 env::current_exe()?
                     .canonicalize()?
                     .to_str()
-                    .context("程序路径无效")?,
+                    .context("Invalid executable path")?,
                 args,
                 None,
             );
@@ -105,7 +111,7 @@ fn cli(args: &[&str]) -> Result<()> {
         ["start" | "stop" | "restart" | "status" | "_auto", ..] => {
             Request::parse(args)?;
         }
-        _ => bail!(HELP),
+        _ => bail!("Invalid command or arguments.\n\n{HELP}"),
     }
     let mut app = App::new(false)?;
     let binary = app.binary();
@@ -117,10 +123,12 @@ fn cli(args: &[&str]) -> Result<()> {
             .as_deref()
             != Some(VERSION)
         {
-            eprintln!("系统副本与命令版本不同，请运行 ramdisk setup");
+            eprintln!(
+                "The installed version differs from the CLI version. Run 'ramdisk setup' to update it."
+            );
             ensure!(
                 matches!(args[0], "status" | "stop" | "uninstall" | "validate"),
-                "请先更新系统副本"
+                "Update the installed version first"
             );
         }
     }
@@ -129,7 +137,10 @@ fn cli(args: &[&str]) -> Result<()> {
             let exe = if system::exists(&binary)? {
                 binary
             } else {
-                env::current_exe()?.to_str().context("程序路径无效")?.into()
+                env::current_exe()?
+                    .to_str()
+                    .context("Invalid executable path")?
+                    .into()
             };
             elevate(&exe, args, None)
         }
@@ -138,7 +149,7 @@ fn cli(args: &[&str]) -> Result<()> {
         ["_save", hash] => app.save(hash, &stdin_bytes()?),
         ["validate"] => {
             app.load(true)?;
-            println!("配置有效");
+            println!("The configuration is valid.");
             Ok(())
         }
         _ => {
@@ -167,8 +178,13 @@ impl App {
             Err(e) => return Err(e),
         };
         if action == "_auto" {
-            let i = r.target.context("缺少自动启动目标")?;
-            ensure!(i != TMP || self.admin, "tmpfs 自启需要系统服务");
+            let i = r
+                .target
+                .context("No disk specified for automatic startup")?;
+            ensure!(
+                i != TMP || self.admin,
+                "Automatic startup of tmpfs requires the system service"
+            );
             let d = &config.as_ref().unwrap().disks[i];
             if !d.enabled || !d.auto_start {
                 return Ok(false);
@@ -189,7 +205,7 @@ impl App {
             }
             states[i] = self
                 .current(i, &boot)
-                .with_context(|| format!("无法核实 {name} 状态"))?;
+                .with_context(|| format!("Could not verify the status of {name}"))?;
             let state = states[i].as_ref();
             let actual = state.map_or(0, |s| s.mib);
             total += actual;
@@ -202,7 +218,7 @@ impl App {
             }
             if let Some(device) = state.and_then(State::interrupted_device) {
                 let message = format!(
-                    "APFS 设备 {device}（{actual} MiB）创建中断，请执行 ramdisk stop apfs 清理后重试"
+                    "APFS disk creation was interrupted on {device} ({actual} MiB). Run 'ramdisk stop apfs' to clean up, then try again."
                 );
                 if action == "status" {
                     println!("{message}");
@@ -215,14 +231,14 @@ impl App {
             let d = &config.as_ref().unwrap().disks[i];
             if action == "status" {
                 let running = state.map_or_else(
-                    || "未运行".to_string(),
+                    || "stopped".to_string(),
                     |s| {
                         format!(
-                            "运行中 {} MiB {}{}",
+                            "running ({} MiB at {}){}",
                             s.mib,
                             s.path,
                             if s.pending {
-                                "（初始化未完成）"
+                                " (initialization incomplete)"
                             } else {
                                 ""
                             }
@@ -230,8 +246,8 @@ impl App {
                     },
                 );
                 println!(
-                    "{name} {running}，配置{} {} MiB {}",
-                    if d.enabled { "已启用" } else { "已禁用" },
+                    "{name}: {running} | Configuration: {}, {} MiB at {}",
+                    if d.enabled { "enabled" } else { "disabled" },
                     d.mib,
                     d.path
                 );
@@ -241,18 +257,18 @@ impl App {
                         .check_mount(i, &d.path, true)
                         .and_then(|_| self.available(&d.path))
                 {
-                    eprintln!("{name} 挂载点不可用，{e:#}");
+                    eprintln!("Mount point unavailable for {name}: {e:#}");
                 }
                 continue;
             }
             if action == "start" {
-                ensure!(d.enabled || r.target.is_none(), "{name} 已禁用");
+                ensure!(d.enabled || r.target.is_none(), "{name} is disabled");
                 if let Some(s) = state {
                     resume[i] = d.enabled && s.pending;
                     if !resume[i] {
                         self.log(
                             Level::Info,
-                            format_args!("{name} 已在运行 {}，如需应用配置请使用 restart", s.path),
+                            format_args!("{name} is already running at {}. Run 'ramdisk restart {name}' to apply configuration changes.", s.path),
                         );
                     }
                     continue;
@@ -264,7 +280,7 @@ impl App {
                         .check_mount(i, &d.path, true)
                         .and_then(|_| self.available(&d.path))
                 {
-                    eprintln!("{name} 启动预检失败，{e:#}");
+                    eprintln!("Startup checks failed for {name}: {e:#}");
                     failed[i] = true;
                     continue;
                 }
@@ -290,8 +306,8 @@ impl App {
                 .map(|(_, s)| s.as_ref().unwrap().target())
                 .collect();
             confirm(&format!(
-                "即将卸载 {}，盘内全部数据将永久丢失。",
-                paths.join("、")
+                "Unmounting {} will permanently erase all data on the selected disks.",
+                paths.join(", ")
             ))?;
         }
         for (i, name) in NAMES.iter().enumerate() {
@@ -300,7 +316,7 @@ impl App {
                     Ok(()) => states[i] = None,
                     Err(e) => {
                         failed[i] = true;
-                        eprintln!("{name} 卸载失败，{e:#}");
+                        eprintln!("Failed to unmount {name}: {e:#}");
                     }
                 }
             }
@@ -321,10 +337,13 @@ impl App {
             })();
             if let Err(e) = result {
                 failed[i] = true;
-                eprintln!("{name} 启动失败，{e:#}");
+                eprintln!("Failed to start {name}: {e:#}");
             }
         }
-        ensure!(!failed.contains(&true), "部分操作失败，已保留成功的结果");
+        ensure!(
+            !failed.contains(&true),
+            "One or more operations failed. Successful changes remain in effect."
+        );
         Ok(false)
     }
 }

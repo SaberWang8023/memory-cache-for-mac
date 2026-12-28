@@ -9,9 +9,9 @@ const PROJECT: &str = "https://github.com/SaberWang8023/ramdisk-for-mac";
 fn run(cmd: &mut Command) -> Result<()> {
     ensure!(
         cmd.status()
-            .with_context(|| format!("无法启动 {cmd:?}"))?
+            .with_context(|| format!("Could not launch {cmd:?}"))?
             .success(),
-        "命令失败 {cmd:?}"
+        "Command failed: {cmd:?}"
     );
     Ok(())
 }
@@ -25,7 +25,7 @@ fn formula(hashes: &[String; 2]) -> String {
     let [arm_hash, intel_hash] = hashes;
     format!(
         r##"class Ramdisk < Formula
-  desc "管理 macOS 的 tmpfs 和 APFS 内存盘"
+  desc "Manage tmpfs and APFS RAM disks on macOS"
   homepage "{PROJECT}"
   version "{VERSION}"
   license "MIT"
@@ -49,8 +49,9 @@ fn formula(hashes: &[String; 2]) -> String {
 
   def caveats
     <<~EOS
-      安装或升级后请执行 ramdisk setup。
-      卸载前请先保存盘内数据，执行 ramdisk stop 和 ramdisk uninstall。
+      Run 'ramdisk setup' after installing or upgrading ramdisk.
+      Before uninstalling, back up your RAM disk data.
+      Then run 'ramdisk stop' followed by 'ramdisk uninstall'.
     EOS
   end
 
@@ -65,7 +66,7 @@ end
 fn package(tag: &str) -> Result<()> {
     ensure!(
         tag == format!("v{VERSION}"),
-        "标签必须与 Cargo.toml 一致，应为 v{VERSION}"
+        "The release tag must match the version in Cargo.toml. Expected v{VERSION}."
     );
     let dir = Path::new("dist");
     fs::create_dir_all(dir)?;
@@ -118,7 +119,9 @@ fn package(tag: &str) -> Result<()> {
     }
     fs::write(dir.join("SHA256SUMS"), sums)?;
     fs::write(dir.join("ramdisk.rb"), formula(&hashes))?;
-    println!("已生成 {tag} 的双架构发布包、校验文件和 Homebrew 配方，位于 dist/");
+    println!(
+        "Packaged {tag} for both architectures. See dist/ for the archives, checksums, and Homebrew formula."
+    );
     Ok(())
 }
 
@@ -128,7 +131,7 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [cmd] if cmd == "package" => package(&format!("v{VERSION}")),
         [cmd, tag] if cmd == "package" => package(tag),
-        _ => bail!("用法 cargo xtask package [v{VERSION}]"),
+        _ => bail!("Usage: cargo xtask package [v{VERSION}]"),
     }
 }
 

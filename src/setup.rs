@@ -75,13 +75,13 @@ impl App {
         protected(&path, false)?;
         ensure!(
             fs::read_to_string(path)?.trim() == self.uid.to_string(),
-            "安装归属不匹配"
+            "The installation belongs to a different user"
         );
         Ok(())
     }
 
     pub fn install(&self) -> Result<()> {
-        ensure!(self.admin, "安装需要管理员权限");
+        ensure!(self.admin, "Installation requires administrator privileges");
         if !exists(&self.base)? {
             fs::create_dir(&self.base)?;
             if crate::system::uid() == 0 {
@@ -94,7 +94,7 @@ impl App {
         if !exists(&owner)? {
             ensure!(
                 fs::read_dir(&self.base)?.next().is_none(),
-                "安装目录已有未知文件，拒绝接管"
+                "Refusing to install because the installation directory contains unrecognized files"
             );
             atomic(&owner, self.uid.to_string().as_bytes(), 0o644)?;
         }
@@ -114,7 +114,7 @@ impl App {
         let info = fs::symlink_metadata(&user)?;
         ensure!(
             info.is_dir() && info.uid() == self.uid && info.mode() & 0o022 == 0,
-            "用户状态目录不安全"
+            "Unsafe user state directory"
         );
         self.dirs(&self.home, "Library/LaunchAgents", true)?;
         self.dirs(&self.home, "Library/Logs", true)?;
@@ -122,12 +122,12 @@ impl App {
         self.deploy(&binary, validation.is_ok())?;
         if let Err(e) = validation {
             eprintln!(
-                "已部署 ramdisk {VERSION}，配置无效，暂未加载服务：{e:#}\n请执行 ramdisk config 或 ramdisk config --reset 修复配置，再执行 ramdisk setup"
+                "Installed ramdisk {VERSION}. Services were not loaded because the configuration is invalid: {e:#}\nRun 'ramdisk config' to fix the configuration or 'ramdisk config --reset' to restore defaults. Then run 'ramdisk setup' again."
             );
             return Ok(());
         }
         println!(
-            "已部署 ramdisk {VERSION}，配置位于 {config}\n自动启动由 launchd 异步执行，请运行 ramdisk status 查看结果"
+            "Installed ramdisk {VERSION}. Configuration file: {config}\nlaunchd handles automatic startup in the background. Run 'ramdisk status' to check disk status."
         );
         Ok(())
     }
@@ -184,7 +184,7 @@ impl App {
                 if fresh {
                     ensure!(
                         !exists(&s.file)? && !self.loaded(s),
-                        "服务已存在，拒绝接管 {}",
+                        "Refusing to take over an existing service: {}",
                         s.file
                     );
                 }
@@ -232,22 +232,27 @@ impl App {
                 restore(self.bootstrap(&services[i]));
             }
             if !errors.is_empty() {
-                bail!("{error:#}，回滚不完整，{}", errors.join("，"));
+                bail!("{error:#}\nRollback was incomplete: {}", errors.join("\n"));
             }
-            return Err(error.context("部署失败，已回滚程序和服务"));
+            return Err(error.context(
+                "Deployment failed. The program and services were restored to their previous state",
+            ));
         }
         Ok(())
     }
 
     pub fn uninstall(&self, purge: bool) -> Result<()> {
-        ensure!(self.admin, "卸载需要管理员权限");
+        ensure!(
+            self.admin,
+            "Uninstallation requires administrator privileges"
+        );
         let _lock = self.lock()?;
         self.verify_owner()?;
         let boot = self.sysctl("kern.bootsessionuuid")?;
         for (i, name) in NAMES.iter().enumerate() {
             ensure!(
                 self.current(i, &boot)?.is_none(),
-                "{name} 正在运行，请先执行 ramdisk stop"
+                "{name} is still running. Run 'ramdisk stop' first."
             );
         }
         let services = self.services();
@@ -284,10 +289,10 @@ impl App {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .context("未知文件，保留归属和配置")?;
+                    .context("Unrecognized file name. Ownership information and configuration were preserved.")?;
                 ensure!(
                     known.contains(&name) && path.symlink_metadata()?.is_file(),
-                    "发现未知文件，保留归属和配置，请检查 {}",
+                    "Unrecognized file. Ownership information and configuration were preserved. Check {}",
                     path.display()
                 );
             }
@@ -295,9 +300,12 @@ impl App {
                 self.remove(false, &format!("{}/{name}", self.base))?;
             }
             fs::remove_dir(Path::new(&self.base))?;
-            println!("已卸载并清除配置和备份");
+            println!("Uninstalled ramdisk and removed the configuration and backups.");
         } else {
-            println!("已卸载，配置保留在 {}", self.config_path());
+            println!(
+                "Uninstalled ramdisk. The configuration was preserved at {}",
+                self.config_path()
+            );
         }
         Ok(())
     }

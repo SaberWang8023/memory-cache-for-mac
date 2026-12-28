@@ -81,7 +81,7 @@ fn valid_device(value: &str) -> bool {
 }
 
 fn fingerprint(m: &Metadata) -> Result<String> {
-    ensure!(m.is_dir(), "挂载点不是目录");
+    ensure!(m.is_dir(), "The mount point is not a directory");
     Ok(format!(
         "{}:{}:{}",
         m.dev(),
@@ -120,7 +120,7 @@ impl App {
         }
         if exists(path)?
             && fs::symlink_metadata(path)?.dev()
-                != fs::metadata(Path::new(path).parent().context("路径无效")?)?.dev()
+                != fs::metadata(Path::new(path).parent().context("Invalid mount path")?)?.dev()
         {
             return Ok(Some(false));
         }
@@ -128,20 +128,25 @@ impl App {
     }
 
     pub fn available(&self, path: &str) -> Result<()> {
-        ensure!(self.mounted(path)?.is_none(), "挂载点已被占用 {path}");
+        ensure!(
+            self.mounted(path)?.is_none(),
+            "Mount point already in use: {path}"
+        );
         if exists(path)? {
             let _dir = open_dir(path)?;
             ensure!(
                 fs::read_dir(path)?.next().is_none(),
-                "拒绝覆盖非空目录 {path}"
+                "Refusing to mount over a nonempty directory: {path}"
             );
         }
         Ok(())
     }
 
     fn device_inode(&self, device: &str) -> Result<Option<u64>> {
-        ensure!(valid_device(device), "RAM 设备编号无效");
-        let name = device.strip_prefix("/dev/").context("设备路径无效")?;
+        ensure!(valid_device(device), "Invalid RAM disk device identifier");
+        let name = device
+            .strip_prefix("/dev/")
+            .context("Invalid device path")?;
         match fs::symlink_metadata(Path::new(&self.device_dir).join(name)) {
             Ok(meta) => Ok(Some(meta.ino())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -151,10 +156,10 @@ impl App {
 
     fn image(&self, s: &State, require_raw: bool) -> Result<()> {
         let device = s.device.as_str();
-        ensure!(valid_device(device), "RAM 设备编号无效");
+        ensure!(valid_device(device), "Invalid RAM disk device identifier");
         ensure!(
             !require_raw || s.raw_inode.is_some(),
-            "缺少新建设备 {device} 的节点身份，拒绝操作"
+            "Cannot proceed without the inode number for the new device {device}"
         );
         let uri = format!("ram://{}", s.mib * 2048);
         let info: Images = plist::from_bytes(&self.bytes(true, HDI, &["info", "-plist"])?)?;
@@ -168,12 +173,12 @@ impl App {
                         .entities
                         .iter()
                         .any(|e| e.device.as_deref() == Some(device))),
-            "无法确认 {device} 的 RAM 映像或分区状态，拒绝操作"
+            "Cannot proceed because the RAM disk image or partition state for {device} could not be verified"
         );
         if let Some(inode) = s.raw_inode {
             ensure!(
                 self.device_inode(device)? == Some(inode),
-                "设备 {device} 已变化"
+                "Device {device} has changed"
             );
         }
         Ok(())
@@ -184,15 +189,15 @@ impl App {
         if i == TMP {
             ensure!(
                 self.mounted(path)? == Some(true),
-                "无法确认 tmpfs 挂载 {path}"
+                "Could not verify the tmpfs mount at {path}"
             );
             return fingerprint(&fs::symlink_metadata(path)?);
         }
-        ensure!(valid_device(device), "RAM 设备编号无效");
+        ensure!(valid_device(device), "Invalid RAM disk device identifier");
         let vol: Volume = plist::from_bytes(&self.bytes(true, DISK, &["info", "-plist", path])?)?;
         ensure!(
             vol.kind == "apfs" && vol.path == path && !vol.uuid.is_empty() && vol.stores.len() == 1,
-            "APFS 卷信息不匹配"
+            "The APFS volume does not match the expected configuration"
         );
         let prefix = format!("{}s", &device[5..]);
         ensure!(
@@ -202,7 +207,7 @@ impl App {
                 .is_some_and(|n| !n.is_empty()
                     && !n.starts_with('0')
                     && n.bytes().all(|b| b.is_ascii_digit())),
-            "APFS 底层设备不匹配"
+            "The APFS physical store does not match the expected device"
         );
         Ok(vol.uuid)
     }
@@ -218,7 +223,8 @@ impl App {
         } else {
             crate::system::read_user(&file, 16384, self.uid)?
         };
-        let s: State = toml::from_str(std::str::from_utf8(&bytes)?).context("运行记录损坏")?;
+        let s: State = toml::from_str(std::str::from_utf8(&bytes)?)
+            .context("Failed to parse the disk state file")?;
         if s.boot != boot {
             return Ok(None);
         }
@@ -230,32 +236,36 @@ impl App {
                 } else {
                     valid_device(&s.device)
                 }),
-            "运行记录无效"
+            "Invalid disk state record"
         );
         if let Some(inode) = s.raw_inode {
             ensure!(
                 i == APFS && s.pending && s.id.is_empty(),
-                "待清理设备记录无效"
+                "Invalid state record for the device awaiting cleanup"
             );
             self.check_mount(i, &s.path, false)?;
             let Some(actual) = self.device_inode(&s.device)? else {
                 return Ok(None);
             };
-            ensure!(inode == actual, "设备 {} 已变化，拒绝操作", s.device);
+            ensure!(
+                inode == actual,
+                "Cannot proceed because device {} has changed",
+                s.device
+            );
             return Ok(Some(s));
         }
         self.check_mount(i, &s.path, true)?;
         if self.mounted(&s.path)?.is_none() {
             ensure!(
                 i != APFS || self.device_inode(&s.device)?.is_none(),
-                "卷已离线但设备 {} 仍存在，请先核对设备或重启",
+                "The volume is offline, but device {} is still present. Verify the device or restart your Mac before continuing.",
                 s.device
             );
             return Ok(None);
         }
         ensure!(
             self.identity(i, &s.path, &s.device)? == s.id,
-            "挂载身份已变化，拒绝操作 {}",
+            "Cannot proceed because the mount at {} has changed",
             s.path
         );
         Ok(Some(s))
@@ -290,14 +300,14 @@ impl App {
             .next()
             .filter(|s| valid_device(s))
             .map(str::to_owned)
-            .context("无法识别新建的 RAM 设备")
+            .context("Could not identify the new RAM disk device")
     }
 
     pub fn create(&self, i: usize, d: &Disk, boot: &str) -> Result<State> {
         self.log(
             Level::Debug,
             format_args!(
-                "{} 准备创建 {} MiB，目录数 {}",
+                "Creating {} ({} MiB, directory count: {})",
                 NAMES[i],
                 d.mib,
                 d.directories.len()
@@ -308,7 +318,7 @@ impl App {
             let sub = d
                 .path
                 .strip_prefix(&format!("{}/", self.home))
-                .context("路径无效")?;
+                .context("Invalid mount path")?;
             self.dirs(&self.home, sub, true)?;
         }
         self.available(&d.path)?;
@@ -336,11 +346,14 @@ impl App {
             if i == APFS {
                 state.raw_inode = Some(
                     self.device_inode(&state.device)?
-                        .context("找不到新建的 RAM 设备")?,
+                        .context("Could not find the new RAM disk device")?,
                 );
                 self.record(i, &state)?;
                 self.image(&state, true)?;
-                let name = d.volume_name.as_deref().context("缺少卷名")?;
+                let name = d
+                    .volume_name
+                    .as_deref()
+                    .context("Missing APFS volume name")?;
                 partition_started = true;
                 self.run(
                     true,
@@ -361,14 +374,17 @@ impl App {
             let cleanup = if i == APFS {
                 self.detach(&state, !partition_started)
                     .and_then(|_| self.remove(true, &self.state_path(i)))
-                    .with_context(|| format!("请核对设备 {}", state.device))
+                    .with_context(|| format!("Check device {}", state.device))
             } else if self.identity(i, &d.path, "").is_ok_and(|id| id == state.id) {
                 self.run(false, "/sbin/umount", &[&d.path]).map(|_| ())
             } else {
-                Err(anyhow::anyhow!("身份未知，未卸载 {}", d.path))
+                Err(anyhow::anyhow!(
+                    "Skipped unmounting {} because the mount could not be verified",
+                    d.path
+                ))
             };
             if let Err(other) = cleanup {
-                bail!("{e:#}，挂载清理失败，{other:#}");
+                bail!("{e:#}\nFailed to clean up the mount: {other:#}");
             }
             return Err(e);
         }
@@ -378,16 +394,20 @@ impl App {
     pub fn finish(&self, i: usize, d: &Disk, s: &State) -> Result<()> {
         ensure!(
             d.path == s.path && d.mib == s.mib,
-            "初始化未完成，请恢复原路径和容量或使用 restart"
+            "Initialization is incomplete. Restore the original path and size or run 'ramdisk restart {}'.",
+            NAMES[i]
         );
         ensure!(
             self.current(i, &s.boot)?.as_ref() == Some(s),
-            "无法核实挂载 {}",
+            "Could not verify the mount at {}",
             d.path
         );
         if i == TMP {
             let dir = open_dir(&d.path)?;
-            ensure!(fingerprint(&dir.metadata()?)? == s.id, "挂载身份已变化");
+            ensure!(
+                fingerprint(&dir.metadata()?)? == s.id,
+                "The mount has changed"
+            );
             dir.set_permissions(Permissions::from_mode(0o700))?;
             fchown(&dir, Some(self.uid), None)?;
         }
@@ -397,14 +417,20 @@ impl App {
         if d.exclude_from_spotlight {
             let marker = format!("{}/.metadata_never_index", d.path);
             if !exists(&marker)? && self.write(true, &marker, &[], 0o644).is_err() {
-                self.log(Level::Warn, "未能创建索引标记");
+                self.log(
+                    Level::Warn,
+                    "Could not create the .metadata_never_index file",
+                );
             }
             ensure!(
                 self.identity(i, &s.path, &s.device)? == s.id,
-                "挂载身份已变化"
+                "The mount has changed"
             );
             if let Err(e) = self.run(i == APFS, "/usr/bin/mdutil", &["-i", "off", &s.path]) {
-                self.log(Level::Warn, format_args!("未能关闭 Spotlight 索引，{e}"));
+                self.log(
+                    Level::Warn,
+                    format_args!("Could not disable Spotlight indexing: {e}"),
+                );
             }
         }
         self.record(
@@ -416,7 +442,7 @@ impl App {
         )?;
         self.log(
             Level::Info,
-            format_args!("{} 已启动 {} MiB {}", NAMES[i], s.mib, s.path),
+            format_args!("Started {} ({} MiB at {})", NAMES[i], s.mib, s.path),
         );
         Ok(())
     }
@@ -424,7 +450,7 @@ impl App {
     pub fn stop(&self, i: usize, s: &State) -> Result<()> {
         ensure!(
             self.current(i, &s.boot)?.as_ref() == Some(s),
-            "状态已变化，取消卸载"
+            "Unmount canceled because the disk state has changed"
         );
         if i == APFS {
             self.detach(s, s.raw_inode.is_some())?;
@@ -434,7 +460,7 @@ impl App {
         self.remove(i == APFS, &self.state_path(i))?;
         self.log(
             Level::Info,
-            format_args!("{} 已停止 {}", NAMES[i], s.target()),
+            format_args!("Stopped {} ({})", NAMES[i], s.target()),
         );
         Ok(())
     }
