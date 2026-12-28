@@ -303,7 +303,7 @@ impl App {
         );
         let _lock = self.lock()?;
         self.verify_owner()?;
-        let boot = self.sysctl("kern.bootsessionuuid")?;
+        let boot = self.boot_session()?;
         for kind in DiskKind::ALL {
             let name = kind.name();
             ensure!(

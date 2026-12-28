@@ -1,3 +1,9 @@
+mod directories;
+mod macos;
+
+pub(crate) use directories::prepare;
+pub(crate) use macos::Mount;
+
 use crate::config::Level;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -234,10 +240,10 @@ impl App {
             );
             id
         };
-        let mut app = Self {
+        Ok(Self {
             admin,
             uid: target,
-            home: String::new(),
+            home: macos::home_directory(target)?,
             base: BASE.into(),
             library: "/Library".into(),
             volumes: "/Volumes".into(),
@@ -247,38 +253,7 @@ impl App {
             level: Level::Info,
             #[cfg(test)]
             mock: Box::new(|_, _, _| bail!("测试中禁止执行系统命令")),
-        };
-        let name = app.run(RunAs::Current, "/usr/bin/id", &["-nu", &target.to_string()])?;
-        ensure!(
-            !name.contains('/') && !name.starts_with('-') && !name.is_empty(),
-            "Invalid account name"
-        );
-        let info = app.run(
-            RunAs::Current,
-            "/usr/bin/dscl",
-            &[
-                ".",
-                "-read",
-                &format!("/Users/{name}"),
-                "NFSHomeDirectory",
-                "UniqueID",
-            ],
-        )?;
-        let field = |key: &str| {
-            info.lines()
-                .find_map(|s| s.strip_prefix(key))
-                .context("Could not read account information")
-        };
-        let home = field("NFSHomeDirectory: ")?;
-        ensure!(
-            field("UniqueID: ")?.parse::<u32>()? == target
-                && home.starts_with("/Users/")
-                && fs::canonicalize(home)? == Path::new(home)
-                && fs::metadata(home)?.uid() == target,
-            "Invalid target user or home directory"
-        );
-        app.home = home.into();
-        Ok(app)
+        })
     }
 
     pub fn binary(&self) -> String {
@@ -335,10 +310,31 @@ impl App {
             .to_owned())
     }
 
-    pub fn sysctl(&self, name: &str) -> Result<String> {
-        let value = self.run(RunAs::Current, "/usr/sbin/sysctl", &["-n", name])?;
-        ensure!(!value.is_empty(), "Could not read {name}");
-        Ok(value)
+    pub fn physical_memory(&self) -> Result<u64> {
+        #[cfg(test)]
+        return Ok(self.run(RunAs::Current, "hw.memsize", &[])?.parse()?);
+        #[cfg(not(test))]
+        macos::physical_memory()
+    }
+
+    pub fn boot_session(&self) -> Result<String> {
+        #[cfg(test)]
+        return self.run(RunAs::Current, "kern.bootsessionuuid", &[]);
+        #[cfg(not(test))]
+        macos::boot_session()
+    }
+
+    pub fn mount_at(&self, path: &str) -> Result<Option<Mount>> {
+        #[cfg(test)]
+        return Ok(
+            match self.run(RunAs::Current, "mount_at", &[path])?.as_str() {
+                "tmpfs" => Some(Mount::Tmpfs),
+                "" => None,
+                _ => Some(Mount::Other),
+            },
+        );
+        #[cfg(not(test))]
+        macos::mount_at(path)
     }
 
     pub fn write(&self, run_as: RunAs, path: &str, data: &[u8], mode: u32) -> Result<()> {
@@ -401,15 +397,60 @@ impl App {
         Ok(())
     }
 
-    pub fn log(&self, level: Level, msg: impl std::fmt::Display) {
-        if level <= self.level {
-            if level <= Level::Warn {
-                eprintln!("[warn] {msg}");
-            } else if level == Level::Info {
-                println!("[info] {msg}");
-            } else {
-                println!("[debug] {msg}");
-            }
+    pub fn log_elapsed(&self, stage: &str, elapsed: Duration) {
+        self.log(
+            Level::Debug,
+            format_args!(
+                "pid={} {stage}: {:.3} ms",
+                std::process::id(),
+                elapsed.as_secs_f64() * 1000.0
+            ),
+        );
+    }
+
+    pub fn timed<T>(&self, stage: &str, operation: impl FnOnce() -> T) -> T {
+        if self.level != Level::Debug {
+            return operation();
         }
+        let start = Instant::now();
+        let result = operation();
+        self.log_elapsed(stage, start.elapsed());
+        result
+    }
+
+    pub fn log(&self, level: Level, msg: impl std::fmt::Display) {
+        if level > self.level {
+            return;
+        }
+        if level <= Level::Warn {
+            write_log(io::stderr().lock(), level, msg);
+        } else {
+            write_log(io::stdout().lock(), level, msg);
+        }
+    }
+}
+
+fn write_log(mut out: impl Write, level: Level, msg: impl std::fmt::Display) {
+    let label = match level {
+        Level::Error | Level::Warn => "warn",
+        Level::Info => "info",
+        Level::Debug => "debug",
+    };
+    // 日志管道可能提前关闭，不能因此打断挂载后的身份核验和状态写入。
+    let _ = writeln!(out, "[{label}] {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logging_tolerates_closed_pipe() -> Result<()> {
+        let (reader, mut writer) = io::pipe()?;
+        drop(reader);
+        for level in [Level::Debug, Level::Info, Level::Warn] {
+            write_log(&mut writer, level, "管道已关闭");
+        }
+        Ok(())
     }
 }

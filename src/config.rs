@@ -202,7 +202,7 @@ impl App {
 
     pub fn parse(&self, raw: &[u8]) -> Result<Config> {
         let input = Input::decode(raw, &self.template())?;
-        let memory = self.sysctl("hw.memsize")?.parse::<u64>()?;
+        let memory = self.physical_memory()?;
         input.resolve(self.tmpfs, &self.home, &self.volumes, memory)
     }
 

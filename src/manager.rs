@@ -4,6 +4,7 @@ use crate::{
     system::{App, confirm},
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
@@ -194,19 +195,24 @@ impl<'a> Plan<'a> {
 
 impl App {
     pub fn manage(&mut self, request: Request) -> Result<ManageOutcome> {
+        let start = Instant::now();
         let _lock = self.lock()?;
+        let locked = Instant::now();
+        let config = self.load();
+        if let Ok(config) = &config {
+            self.level = config.level;
+            let loaded = Instant::now();
+            self.log_elapsed("lock", locked - start);
+            self.log_elapsed("configuration", loaded - locked);
+        }
         // 停盘只依赖运行记录，即使配置损坏也要允许安全卸载。
         if request.action == Action::Stop {
-            if let Ok(config) = self.load() {
-                self.level = config.level;
-            }
-            let boot = self.sysctl("kern.bootsessionuuid")?;
+            let boot = self.boot_session()?;
             let plan = Plan::for_stop(self, request.target, &boot)?;
             return self.run_plan(plan, &boot, request.yes);
         }
 
-        let config = self.load()?;
-        self.level = config.level;
+        let config = config?;
         if request.action == Action::Auto {
             let kind = request
                 .target
@@ -221,12 +227,14 @@ impl App {
             }
         }
 
-        let boot = self.sysctl("kern.bootsessionuuid")?;
+        let boot = self.boot_session()?;
         if request.action == Action::Status {
             self.status(request.target, &boot, &config)?;
             return Ok(ManageOutcome::Done);
         }
-        let plan = Plan::for_start(self, &request, &boot, &config)?;
+        let plan = self.timed("startup checks", || {
+            Plan::for_start(self, &request, &boot, &config)
+        })?;
         self.run_plan(plan, &boot, request.yes)
     }
 
@@ -243,7 +251,7 @@ impl App {
         if !skip_confirmation {
             plan.confirm()?;
         }
-        plan.execute(self, boot)?;
+        self.timed("execute plan", || plan.execute(self, boot))?;
         Ok(ManageOutcome::Done)
     }
 

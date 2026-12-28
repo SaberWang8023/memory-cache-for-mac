@@ -218,6 +218,7 @@ dependencies = [
  "anyhow",
  "libc",
  "plist",
+ "rustix",
  "serde",
  "sha2",
  "tempfile",

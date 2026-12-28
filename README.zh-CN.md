@@ -112,6 +112,14 @@ directories = []
 
 先执行 `ramdisk validate` 和 `ramdisk status`，再查看相应目录下的 `com.saberwang8023.ramdisk.log` 和 `com.saberwang8023.ramdisk.err.log`。
 
+### 查看启动耗时
+
+用 `ramdisk config` 将文件顶部的 `log_level` 设为 `"debug"`。下次建盘时，日志按进程号（`pid`）列出各阶段耗时，单位为毫秒。对已运行的盘执行 `start` 会跳过已完成的初始化。
+
+手动启动 tmpfs 时，普通用户进程先检查配置，需要提权时再由管理员进程执行。查看包含 `mount_tmpfs` 的那组日志，可以区分挂载、创建目录与索引标记、关闭 Spotlight 和写入运行状态的耗时。`execute plan` 包含实际执行的各个步骤，`management total` 包含本进程的检查和执行时间，请勿重复相加。
+
+### 常见问题
+
 - 初始化未完成时，保持创建时的路径和容量不变，排除错误后执行 `ramdisk start` 补做初始化。
 - 如果 `ramdisk status apfs` 提示设备创建中断，请先执行 `ramdisk stop apfs`，成功后再执行 `ramdisk start apfs`。清理前程序会核对设备身份、容量和分区状态。若无法确认设备仍是原来的空白 RAM 映像，程序会拒绝弹出，请先核对设备或保存数据后重启。
 - 配置损坏时仍可执行 `ramdisk stop`。停盘会核对启动会话、挂载路径与身份。APFS 还会核对卷 UUID、物理设备和 RAM 映像。若只在外部弹出了 APFS 卷，设备可能仍在线，请先核对设备或在保存数据后重启。

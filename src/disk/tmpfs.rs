@@ -1,7 +1,7 @@
 use super::{DiskKind, DiskPhase, Mount, State, open_dir};
 use crate::{
     config::Disk,
-    system::{App, RunAs},
+    system::{App, RunAs, exists},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -41,8 +41,13 @@ impl App {
 
     pub(super) fn create_tmpfs(&self, disk: &Disk, boot: &str) -> Result<State> {
         let relative = DiskKind::Tmpfs.relative_mount(&self.home, &disk.path)?;
-        self.create_dirs(&self.home, relative)?;
-        self.available(&disk.path)?;
+        self.timed("tmpfs mount point", || {
+            if !exists(&disk.path)? {
+                self.prepare_directories(&self.home, &[relative.to_owned()], false)?;
+            }
+            self.check_mount(DiskKind::Tmpfs, &disk.path)?;
+            self.available(&disk.path)
+        })?;
         let mut state = State {
             boot: boot.into(),
             path: disk.path.clone(),
@@ -52,11 +57,13 @@ impl App {
         };
         // 挂载前记录意图。首次查询失败时不能把后续观察到的挂载直接认作自己的盘。
         self.record(DiskKind::Tmpfs, &state)?;
-        if let Err(error) = self.run(
-            RunAs::Current,
-            "/sbin/mount_tmpfs",
-            &["-i", "-s", &format!("{}m", disk.mib), &disk.path],
-        ) {
+        if let Err(error) = self.timed("mount_tmpfs", || {
+            self.run(
+                RunAs::Current,
+                "/sbin/mount_tmpfs",
+                &["-i", "-s", &format!("{}m", disk.mib), &disk.path],
+            )
+        }) {
             if let Err(other) = self.clear_tmpfs_intent(&disk.path) {
                 bail!("{error:#}\nFailed to clear the tmpfs record: {other:#}");
             }

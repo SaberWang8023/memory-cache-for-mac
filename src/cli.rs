@@ -75,6 +75,18 @@ pub fn run(args: &[&str]) -> Result<()> {
             println!("ramdisk {VERSION}");
             return Ok(());
         }
+        ["_prepare", base, flag @ ("dirs" | "marker")] if uid() != 0 => {
+            let paths = stdin_bytes()?;
+            // 此子进程只执行本次准备工作。保留组和其他用户的掩码，确保新目录为 0700。
+            unsafe {
+                let mask = libc::umask(0o077);
+                libc::umask(mask & 0o077);
+            }
+            if !system::prepare(base, std::str::from_utf8(&paths)?, *flag == "marker")? {
+                println!("marker failed");
+            }
+            return Ok(());
+        }
         ["_write", path] if uid() != 0 => return atomic(path, &stdin_bytes()?, 0o644),
         ["setup"] if uid() != 0 => {
             return elevate(
@@ -95,7 +107,9 @@ pub fn run(args: &[&str]) -> Result<()> {
         | ["_save", _] => None,
         _ => Some(Request::parse(args)?),
     };
+    let start = std::time::Instant::now();
     let mut app = App::installed()?;
+    let lookup = start.elapsed();
     let binary = app.binary();
     let uninstall = args[0] == "uninstall";
     if !uninstall || system::exists(&binary)? {
@@ -136,7 +150,10 @@ pub fn run(args: &[&str]) -> Result<()> {
         }
         _ => {
             let request = request.context("Missing disk command")?;
-            if app.manage(request)? == ManageOutcome::NeedsAdmin {
+            let outcome = app.manage(request);
+            app.log_elapsed("account and installation", lookup);
+            app.log_elapsed("management total", start.elapsed());
+            if outcome? == ManageOutcome::NeedsAdmin {
                 return elevate(&binary, args, None);
             }
             Ok(())

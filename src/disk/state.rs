@@ -171,11 +171,19 @@ impl App {
     }
 
     pub(super) fn record(&self, kind: DiskKind, state: &State) -> Result<()> {
-        self.write(
-            kind.run_as(),
-            &self.state_path(kind),
-            toml::to_string(&state.record())?.as_bytes(),
-            0o644,
-        )
+        let stage = match state.phase {
+            DiskPhase::UnverifiedTmpfs => "record mount intent",
+            DiskPhase::Attached { .. } => "record attachment",
+            DiskPhase::Initializing { .. } => "record initializing",
+            DiskPhase::Ready { .. } => "record ready",
+        };
+        self.timed(stage, || {
+            self.write(
+                kind.run_as(),
+                &self.state_path(kind),
+                toml::to_string(&state.record())?.as_bytes(),
+                0o644,
+            )
+        })
     }
 }

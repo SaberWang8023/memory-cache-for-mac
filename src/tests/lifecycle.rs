@@ -442,3 +442,72 @@ fn targeted_stop_ignores_unrelated_invalid_record() -> Result<()> {
     assert!(!fixture.mac.borrow().tmp.is_empty());
     Ok(())
 }
+
+#[test]
+fn tmpfs_batches_directories_and_marker_once_per_mount() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    fixture.set("log_level='debug'\n[tmpfs]\ndirectories=['Cache/Chrome','Cache/Music','Cache/Chrome','下载 目录']");
+    let path = format!("{}/tmpfs", fixture.app.home);
+    fs::create_dir(&path)?;
+    fixture.run("_auto tmpfs")?;
+    fixture.run("start tmpfs")?;
+    assert_eq!(fixture.mac.borrow().batches, 1);
+    for sub in ["Cache", "Cache/Chrome", "Cache/Music", "下载 目录"] {
+        let meta = fs::symlink_metadata(format!("{path}/{sub}"))?;
+        assert!(meta.is_dir());
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&meta) & 0o777, 0o700);
+    }
+    assert!(fs::metadata(format!("{path}/.metadata_never_index"))?.is_file());
+    Ok(())
+}
+
+#[test]
+fn nested_mount_point_and_empty_initialization_use_one_batch() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    fixture.set(
+        "[tmpfs]\nmount_point='~/nested/volume'\ndirectories=[]\nexclude_from_spotlight=false",
+    );
+    fixture.run("start tmpfs")?;
+    assert_eq!(fixture.mac.borrow().batches, 1);
+    assert!(!exists(&format!(
+        "{}/.metadata_never_index",
+        fixture.mac.borrow().tmp
+    ))?);
+    Ok(())
+}
+
+#[test]
+fn retry_rejects_linked_directories_and_preserves_existing_files() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    fixture.mac.borrow_mut().no_downloads = true;
+    assert!(fixture.run("start tmpfs").is_err());
+    fixture.mac.borrow_mut().no_downloads = false;
+    let path = fixture.mac.borrow().tmp.clone();
+    let outside = fixture.dir.path().join("outside");
+    fs::create_dir(&outside)?;
+    let cache = format!("{path}/Cache");
+    symlink(&outside, &cache)?;
+    assert!(fixture.run("start tmpfs").is_err());
+    assert!(!outside.join("Chrome").exists());
+    assert!(
+        fixture
+            .app
+            .current(Tmpfs, "0")?
+            .unwrap()
+            .needs_initialization()
+    );
+    fs::remove_file(cache)?;
+    let marker = format!("{path}/.metadata_never_index");
+    fs::write(&marker, "保留")?;
+    fixture.run("start tmpfs")?;
+    assert_eq!(fs::read_to_string(marker)?, "保留");
+    assert_eq!(fixture.mac.borrow().creates, 1);
+    assert!(
+        !fixture
+            .app
+            .current(Tmpfs, "0")?
+            .unwrap()
+            .needs_initialization()
+    );
+    Ok(())
+}

@@ -38,6 +38,7 @@ pub(super) struct Mac {
     pub(super) wrong_store: bool,
     pub(super) bad_format: bool,
     pub(super) no_downloads: bool,
+    pub(super) batches: usize,
     pub(super) fail_gui: bool,
     pub(super) fail_gui_query: bool,
     pub(super) offline: bool,
@@ -58,30 +59,36 @@ impl Mac {
         let as_owner = run_as == system::RunAs::InstallationOwner;
         let mut out = String::new();
         match (cmd, args) {
-            ("/usr/sbin/sysctl", ["-n", "hw.memsize"]) => out = (self.mem << 30).to_string(),
-            ("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]) => out = self.boot.to_string(),
-            ("/bin/mkdir", ["-m", "700", path]) => {
+            ("hw.memsize", []) => out = (self.mem << 30).to_string(),
+            ("kern.bootsessionuuid", []) => out = self.boot.to_string(),
+            ("_prepare", [path, flag, paths]) => {
                 assert!(as_owner && path.starts_with(root));
+                self.batches += 1;
                 ensure!(
-                    !self.no_downloads || !path.ends_with("/Downloads"),
+                    !self.no_downloads || !paths.split('\0').any(|p| p == "Downloads"),
                     "模拟目录创建失败"
                 );
+                if !system::prepare(path, paths, *flag == "marker")? {
+                    out = "marker failed".into();
+                }
+            }
+            ("/bin/mkdir", ["-m", "700", path]) => {
+                assert!(as_owner && path.starts_with(root));
                 fs::create_dir(path)?;
             }
             ("/bin/rmdir", [path]) => {
                 assert!(as_owner && path.starts_with(root));
                 fs::remove_dir(path)?;
             }
-            ("/sbin/mount", []) => {
-                if !self.tmp.is_empty() {
+            ("mount_at", [path]) => {
+                if self.tmp == *path {
                     if self.fail_mount_query {
                         self.fail_mount_query = false;
                         bail!("模拟挂载后首次查询失败");
                     }
-                    out += &format!("tmpfs on {} (tmpfs, local)\n", self.tmp);
-                }
-                if !self.apfs.is_empty() {
-                    out += &format!("/dev/disk4s1 on {} (apfs, local)\n", self.apfs);
+                    out = "tmpfs".into();
+                } else if self.apfs == *path {
+                    out = "apfs".into();
                 }
             }
             ("/sbin/mount_tmpfs", ["-i", "-s", size, path]) => {

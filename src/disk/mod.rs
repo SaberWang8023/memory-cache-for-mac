@@ -4,7 +4,7 @@ mod tmpfs;
 
 use crate::{
     config::{Disk, Level, relative},
-    system::{App, RunAs, exists},
+    system::{App, Mount, RunAs, exists},
 };
 use anyhow::{Context, Result, ensure};
 use state::DiskPhase;
@@ -52,12 +52,6 @@ impl DiskKind {
     }
 }
 
-#[derive(PartialEq)]
-enum Mount {
-    Tmpfs,
-    Other,
-}
-
 fn open_dir(path: &str) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
@@ -75,20 +69,8 @@ impl App {
     }
 
     fn mounted(&self, path: &str) -> Result<Option<Mount>> {
-        let table = self.run(RunAs::Current, "/sbin/mount", &[])?;
-        let needle = format!(" on {path} (");
-        for line in table.lines() {
-            if line.contains(&needle) {
-                return Ok(Some(
-                    if line.starts_with(&format!("tmpfs{needle}tmpfs,"))
-                        || line == format!("tmpfs{needle}tmpfs)")
-                    {
-                        Mount::Tmpfs
-                    } else {
-                        Mount::Other
-                    },
-                ));
-            }
+        if let Some(mount) = self.mount_at(path)? {
+            return Ok(Some(mount));
         }
         if exists(path)?
             && fs::symlink_metadata(path)?.dev()
@@ -160,29 +142,20 @@ impl App {
             disk.path
         );
         if kind == DiskKind::Tmpfs {
-            self.initialize_tmpfs(state)?;
+            self.timed("tmpfs permissions", || self.initialize_tmpfs(state))?;
         }
-        for sub in &disk.directories {
-            self.create_dirs(&disk.path, sub)?;
-        }
+        self.timed("directories and marker", || {
+            self.prepare_directories(&disk.path, &disk.directories, disk.exclude_from_spotlight)
+        })?;
         if disk.exclude_from_spotlight {
-            let marker = format!("{}/.metadata_never_index", disk.path);
-            if !exists(&marker)?
-                && self
-                    .write(RunAs::InstallationOwner, &marker, &[], 0o644)
-                    .is_err()
-            {
-                self.log(
-                    Level::Warn,
-                    "Could not create the .metadata_never_index file",
-                );
-            }
             self.verify_identity(kind, state)?;
-            if let Err(e) = self.run(
-                kind.run_as(),
-                "/usr/bin/mdutil",
-                &["-i", "off", &state.path],
-            ) {
+            if let Err(e) = self.timed("mdutil", || {
+                self.run(
+                    kind.run_as(),
+                    "/usr/bin/mdutil",
+                    &["-i", "off", &state.path],
+                )
+            }) {
                 self.log(
                     Level::Warn,
                     format_args!("Could not disable Spotlight indexing: {e}"),
