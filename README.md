@@ -12,11 +12,10 @@
 
 ### Homebrew
 
-维护者启用 [Homebrew Tap 同步](#发布)并发布配方后可用。首次安装可直接下载下方的预编译包。
+通过 [Homebrew Tap](https://github.com/SaberWang8023/homebrew-tap) 安装，Homebrew 会按本机架构选择预编译包。
 
 ```sh
-brew tap SaberWang8023/tap
-brew install ramdisk
+brew install saberwang8023/tap/ramdisk
 ramdisk setup
 ramdisk status
 ```
@@ -158,6 +157,12 @@ git push origin v1.0.0
 
 [GitHub Actions 工作流](.github/workflows/ci.yml) 在两个架构上检查格式、Clippy、测试与 CLI。版本标签通过检查后，工作流会构建并校验两个发布包，将它们与校验文件、配方一起发布到 GitHub Release。
 
-如需自动同步配方，请创建公开仓库 `SaberWang8023/homebrew-tap` 并初始化默认分支。为该仓库单独创建拥有 `Contents: Read and write` 权限的 Fine-grained PAT，确认默认分支允许该身份直接更新配方。在主仓库的 Actions Secrets 中保存为 `HOMEBREW_TAP_TOKEN`，并将 Actions 变量 `HOMEBREW_TAP_ENABLED` 设为 `true`。此后发版会同步更新 Tap 的 `Formula/ramdisk.rb`。若仅 Tap 更新失败，修复后重新运行失败的任务即可。
+正式发布成功后，工作流会下载最新正式版的配方、校验文件和双架构压缩包，核对版本、下载地址和 SHA-256，再更新 [Tap 配方](https://github.com/SaberWang8023/homebrew-tap/blob/master/Formula/ramdisk.rb)。相同内容不会重复提交。需要补发时，从默认分支执行以下命令，仅同步最新正式版，不会重新打包或创建 Release。
+
+```sh
+gh workflow run ci.yml -R SaberWang8023/ramdisk-for-mac --ref master
+```
+
+主仓库的 Actions 变量 `HOMEBREW_TAP_ENABLED` 设为 `true` 时启用同步。Tap 仓库的可写部署密钥仅用于该仓库，私钥保存在主仓库的 Actions Secret `HOMEBREW_TAP_DEPLOY_KEY`。轮换密钥时，先将新公钥添加到 Tap 的 Deploy keys 并允许写入，再更新主仓库的 Secret。手动同步验证成功后移除旧公钥。
 
 若升级后发现问题，可从之前的可信 Release 取回匹配架构的程序，先确认配置和运行记录兼容，再执行该版本的 `setup`。若无法确认兼容性，先用当前版本保存数据、停止内存盘并卸载，不要让旧程序直接接管挂载。

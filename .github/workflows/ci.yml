@@ -1,5 +1,6 @@
 name: 检查与发版
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: ["**"]
@@ -10,6 +11,7 @@ permissions:
 
 jobs:
   check:
+    if: github.event_name != 'workflow_dispatch'
     name: 检查 ${{ matrix.os }}
     strategy:
       matrix:
@@ -59,24 +61,56 @@ jobs:
 
   tap:
     needs: release
-    if: vars.HOMEBREW_TAP_ENABLED == 'true'
+    if: >-
+      !cancelled() && vars.HOMEBREW_TAP_ENABLED == 'true' &&
+      github.repository == 'SaberWang8023/ramdisk-for-mac' &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
     concurrency: ramdisk-homebrew
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: SaberWang8023/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      - name: 同步正式发布的配方
+      - name: 下载并核对最新正式版
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p Formula
-          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" -p ramdisk.rb -D Formula --clobber
-          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$GITHUB_REF_NAME"
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$tag" != "$GITHUB_REF_NAME" ]]; then
+            echo "当前最新正式版为 $tag，跳过 $GITHUB_REF_NAME"
+            exit 0
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p "$RUNNER_TEMP/tap-assets"
+          cd "$RUNNER_TEMP/tap-assets"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p ramdisk.rb -p SHA256SUMS -p 'ramdisk-*.tar.gz'
+          # v1.0.0 发布于仓库改名前，仅更新地址，保留原包校验值。
+          if [[ "$tag" == v1.0.0 ]]; then
+            sed -i.bak 's|github.com/SaberWang8023/memory-cache-for-mac|github.com/SaberWang8023/ramdisk-for-mac|g' ramdisk.rb
+          fi
+          ruby -c ramdisk.rb
+          grep -Fxq "  version \"${tag#v}\"" ramdisk.rb
+          for target in aarch64 x86_64; do
+            file="ramdisk-$tag-$target-apple-darwin.tar.gz"
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            grep -Fxq "$digest  $file" SHA256SUMS
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file"
+            grep -F -A1 "url \"$url\"" ramdisk.rb | grep -Fq "sha256 \"$digest\""
+          done
+          echo "TAP_TAG=$tag" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        if: env.TAP_TAG != ''
+        with:
+          repository: SaberWang8023/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      - name: 同步配方到 Homebrew Tap
+        if: env.TAP_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAP_TAG"
+          install -Dm644 "$RUNNER_TEMP/tap-assets/ramdisk.rb" Formula/ramdisk.rb
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/ramdisk.rb
           git diff --cached --quiet && exit 0
-          git commit -m "更新 ramdisk 至 $GITHUB_REF_NAME"
+          git commit -m "更新 ramdisk 至 $TAP_TAG"
           git push
