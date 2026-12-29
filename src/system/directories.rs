@@ -29,15 +29,18 @@ impl Directory {
     }
 }
 
-fn open_directory(parent: &Directory, path: &str) -> Result<Directory> {
+fn open_fd(parent: &Directory, path: &str) -> rustix::io::Result<OwnedFd> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC;
     // 只需搜索目录。旧版 macOS 若不识别 O_SEARCH，仍保留目录和符号链接检查。
     let search = OFlags::from_bits_retain(libc::O_SEARCH as u32);
-    let opened = match openat(parent, path, flags | search, Mode::empty()) {
+    match openat(parent, path, flags | search, Mode::empty()) {
         Err(Errno::INVAL) => openat(parent, path, flags | OFlags::RDONLY, Mode::empty()),
         result => result,
-    };
-    match opened {
+    }
+}
+
+fn open_directory(parent: &Directory, path: &str) -> Result<Directory> {
+    match open_fd(parent, path) {
         Ok(fd) => return Ok(Directory::Open(fd)),
         Err(Errno::ACCESS) => {}
         Err(e) => return Err(e.into()),
@@ -68,8 +71,15 @@ fn open_directory(parent: &Directory, path: &str) -> Result<Directory> {
 fn create_relative(base: &Directory, path: &str) -> Result<()> {
     relative(path)?;
     // 始终相对已打开的父目录操作，拒绝现有或并发替换的符号链接。
-    let mut parent = None;
-    for part in path.split('/') {
+    // 相邻路径常共享多级父目录。每次从根重新打开整个前缀，拒绝任意一段的链接。
+    // 前缀尚未创建或需要 chdir 兼容处理时，仍逐级处理。
+    let (mut parent, rest) = match path.rsplit_once('/') {
+        Some((prefix, leaf)) if let Ok(fd) = open_fd(base, prefix) => {
+            (Some(Directory::Open(fd)), leaf)
+        }
+        _ => (None, path),
+    };
+    for part in rest.split('/') {
         let dir = parent.as_ref().unwrap_or(base);
         match mkdirat(dir, part, Mode::RWXU) {
             Ok(()) | Err(Errno::EXIST) => {}

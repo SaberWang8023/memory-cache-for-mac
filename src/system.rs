@@ -96,7 +96,7 @@ fn read_checked(path: &Path, max: u64, owner: Option<u32>) -> Result<Vec<u8>> {
         "Unsafe file type, link count, or ownership for {}",
         path.display()
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len().min(max) as usize + 1);
     f.take(max + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= max,
@@ -107,11 +107,57 @@ fn read_checked(path: &Path, max: u64, owner: Option<u32>) -> Result<Vec<u8>> {
 }
 
 pub fn atomic(path: &str, data: &[u8], mode: u32) -> Result<()> {
-    if exists(path)? {
-        ensure!(
-            fs::symlink_metadata(path)?.is_file(),
+    let temp = staged_file(path, data, mode)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+// 多个文件仍按顺序逐个替换。调用方只回滚已经替换成功的文件。
+pub fn atomic_batch(files: &[(&str, &[u8], u32)], mut committed: impl FnMut()) -> Result<()> {
+    let mut staged = Vec::with_capacity(files.len());
+    for &(path, data, mode) in files {
+        let temp = staged_file(path, data, mode)?;
+        let device = temp.as_file().metadata()?.dev();
+        staged.push((path, temp, device));
+    }
+    // macOS fcntl(2) 保证 F_FULLFSYNC 会刷新同一设备上此前已 fsync 的数据。
+    // 每台设备的最后一个文件单独做全量刷新，全部同步成功后才发布任何目标文件。
+    for (i, (_, temp, device)) in staged.iter().enumerate() {
+        if staged[i + 1..].iter().any(|(_, _, dev)| dev == device) {
+            sync_file(temp.as_file())?;
+        } else {
+            temp.as_file().sync_all()?;
+        }
+    }
+    for (path, temp, _) in staged {
+        // PersistError 持有临时文件，回滚前先释放它。
+        temp.persist(path).map_err(|error| error.error)?;
+        committed();
+    }
+    Ok(())
+}
+
+fn sync_file(file: &File) -> Result<()> {
+    rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?;
+    Ok(())
+}
+
+pub fn atomic_state(path: &str, data: &[u8]) -> Result<()> {
+    let temp = staged_file(path, data, 0o644)?;
+    macos::sync_state(temp.as_file())?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn staged_file(path: &str, data: &[u8], mode: u32) -> Result<tempfile::NamedTempFile> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => ensure!(
+            m.is_file(),
             "Refusing to replace {path} because it is not a regular file"
-        );
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let mut temp = tempfile::NamedTempFile::new_in(
         Path::new(path)
@@ -124,9 +170,7 @@ pub fn atomic(path: &str, data: &[u8], mode: u32) -> Result<()> {
     }
     temp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    Ok(temp)
 }
 
 pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()> {
@@ -261,18 +305,20 @@ impl App {
     }
 
     pub fn lock(&self) -> Result<File> {
+        self.acquire_lock(false)
+    }
+
+    pub fn status_lock(&self) -> Result<File> {
+        self.acquire_lock(true)
+    }
+
+    fn acquire_lock(&self, shared: bool) -> Result<File> {
         protected_dir(&self.base)?;
         let file = File::open(&self.base)?;
-        let start = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(30) => {
-                    std::thread::sleep(Duration::from_millis(100))
-                }
-                Err(e) => bail!("Could not acquire the ramdisk lock ({e}). Try again later."),
-            }
+        if let Err(e) = macos::lock(&file, shared, Duration::from_secs(30)) {
+            bail!("Could not acquire the ramdisk lock ({e}). Try again later.");
         }
+        Ok(file)
     }
 
     pub fn bytes(&self, run_as: RunAs, program: &str, args: &[&str]) -> Result<Vec<u8>> {
@@ -379,18 +425,23 @@ impl App {
         for part in sub.split('/') {
             path.push('/');
             path.push_str(part);
-            if !exists(&path)? {
-                if matches!(missing, MissingDir::Allow) {
-                    return Ok(());
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if matches!(missing, MissingDir::Allow) {
+                        return Ok(());
+                    }
+                    self.run(
+                        RunAs::InstallationOwner,
+                        "/bin/mkdir",
+                        &["-m", "700", &path],
+                    )?;
+                    fs::symlink_metadata(&path)?
                 }
-                self.run(
-                    RunAs::InstallationOwner,
-                    "/bin/mkdir",
-                    &["-m", "700", &path],
-                )?;
-            }
+                Err(e) => return Err(e.into()),
+            };
             ensure!(
-                fs::symlink_metadata(&path)?.is_dir(),
+                meta.is_dir(),
                 "Expected a directory at {path}. Symbolic links are not allowed"
             );
         }

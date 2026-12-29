@@ -1,5 +1,76 @@
 use anyhow::{Context, Result, bail, ensure};
-use std::{ffi::CStr, fs, io, mem, os::unix::fs::MetadataExt, path::Path, ptr};
+use rustix::event::kqueue::{Event, EventFilter, EventFlags, VnodeEvents, kevent, kqueue};
+use std::{
+    ffi::CStr,
+    fs::{self, File, TryLockError},
+    io, mem,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
+    ptr,
+    time::{Duration, Instant},
+};
+
+pub(super) fn lock(file: &File, shared: bool, timeout: Duration) -> Result<(), TryLockError> {
+    let attempt = if shared {
+        File::try_lock_shared
+    } else {
+        File::try_lock
+    };
+    match attempt(file) {
+        Err(TryLockError::WouldBlock) => {}
+        result => return result,
+    }
+    let start = Instant::now();
+    let change = Event::new(
+        EventFilter::Vnode {
+            vnode: file.as_raw_fd(),
+            flags: VnodeEvents::from_bits_retain(libc::NOTE_FUNLOCK),
+        },
+        EventFlags::ADD | EventFlags::CLEAR,
+        ptr::null_mut(),
+    );
+    // 队列的生命周期短于借用的文件。先订阅再尝试加锁，避免漏掉订阅前发生的解锁。
+    let queue = kqueue()
+        .ok()
+        .filter(|q| unsafe { kevent(q, &[change], &mut [] as &mut [Event], None).is_ok() });
+    loop {
+        match attempt(file) {
+            Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {}
+            result => return result,
+        }
+        // 不支持解锁通知时，保留原有的定时重试和总超时。
+        let wait = timeout
+            .saturating_sub(start.elapsed())
+            .min(Duration::from_millis(100));
+        if let Some(q) = &queue {
+            // 文件仍在借用中，事件只负责唤醒。锁的归属始终以再次加锁的结果为准。
+            match unsafe { kevent(q, &[], &mut [change], Some(wait)) } {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(TryLockError::Error(e.into())),
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+pub(super) fn sync_state(file: &File) -> io::Result<()> {
+    // 本次开机的记录只需保证数据先于重命名落盘。旧设备不支持屏障时使用完整同步。
+    loop {
+        // fcntl 的此操作不读取第三个参数，文件描述符在调用期间保持打开。
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY) => {
+                return file.sync_all();
+            }
+            _ => return Err(error),
+        }
+    }
+}
 
 pub(super) fn home_directory(uid: u32) -> Result<String> {
     let mut buf = vec![0u8; 4096];
@@ -127,6 +198,23 @@ pub(super) fn mount_at(path: &str) -> Result<Option<Mount>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_does_not_leave_a_waiter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let held = File::open(dir.path())?;
+        let other = File::open(dir.path())?;
+        held.try_lock()?;
+        for shared in [true, false] {
+            assert!(matches!(
+                lock(&other, shared, Duration::from_millis(2)),
+                Err(TryLockError::WouldBlock)
+            ));
+        }
+        drop(held);
+        other.try_lock()?;
+        Ok(())
+    }
 
     #[test]
     fn read_only_system_queries() -> Result<()> {

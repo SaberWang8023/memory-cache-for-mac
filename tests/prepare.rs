@@ -52,3 +52,28 @@ fn prepare_preserves_searchable_parents_and_creates_private_directories() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn prepare_rejects_links_in_a_shared_prefix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().canonicalize()?;
+    fs::create_dir_all(base.join("目录/已有/父目录"))?;
+    fs::create_dir_all(base.join("外部/父目录"))?;
+    std::os::unix::fs::symlink(base.join("外部"), base.join("目录/链接"))?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ramdisk"))
+        .arg("_prepare")
+        .arg(&base)
+        .arg("dirs")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    write!(
+        child.stdin.take().unwrap(),
+        "目录/已有/父目录/一\0目录/已有/父目录/二\0目录/链接/父目录/三"
+    )?;
+    assert!(!child.wait_with_output()?.status.success());
+    assert!(base.join("目录/已有/父目录/一").is_dir());
+    assert!(base.join("目录/已有/父目录/二").is_dir());
+    assert!(!base.join("外部/父目录/三").exists());
+    Ok(())
+}

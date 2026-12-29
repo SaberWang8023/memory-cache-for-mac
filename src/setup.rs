@@ -1,6 +1,8 @@
 use crate::{
     disk::DiskKind,
-    system::{App, CommandExit, RunAs, VERSION, atomic, exists, protected_file, read},
+    system::{
+        App, CommandExit, RunAs, VERSION, atomic, atomic_batch, exists, protected_file, read,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -62,6 +64,28 @@ struct Backup {
     mode: u32,
 }
 
+impl Backup {
+    fn capture(app: &App, path: &str, run_as: RunAs, mode: u32) -> Result<Self> {
+        let data = if exists(path)? {
+            Some(match run_as {
+                RunAs::Current => {
+                    protected_file(path)?;
+                    read(path, 128 << 20)?
+                }
+                RunAs::InstallationOwner => crate::system::read_user(path, 1024 * 1024, app.uid)?,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            path: path.into(),
+            run_as,
+            data,
+            mode,
+        })
+    }
+}
+
 impl App {
     fn services(&self) -> [Service; 2] {
         [
@@ -101,15 +125,21 @@ impl App {
         }
         let _lock = self.lock()?;
         let owner = format!("{}/owner.uid", self.base);
+        let config = self.config_path();
         if !exists(&owner)? {
             ensure!(
                 fs::read_dir(&self.base)?.next().is_none(),
                 "Refusing to install because the installation directory contains unrecognized files"
             );
-            atomic(&owner, self.uid.to_string().as_bytes(), 0o644)?;
+            atomic_batch(
+                &[
+                    (&owner, self.uid.to_string().as_bytes(), 0o644),
+                    (&config, self.template().as_bytes(), 0o644),
+                ],
+                || {},
+            )?;
         }
         self.verify_owner()?;
-        let config = self.config_path();
         if !exists(&config)? {
             atomic(&config, self.template().as_bytes(), 0o644)?;
         }
@@ -156,14 +186,11 @@ impl App {
         }
     }
 
-    fn service_states(&self) -> Result<Vec<(Service, ServiceState)>> {
-        self.services()
-            .into_iter()
-            .map(|service| {
-                let state = self.service_state(&service)?;
-                Ok((service, state))
-            })
-            .collect()
+    fn service_states(&self) -> Result<[(Service, ServiceState); 2]> {
+        let [daemon, agent] = self.services();
+        let system = self.service_state(&daemon)?;
+        let gui = self.service_state(&agent)?;
+        Ok([(daemon, system), (agent, gui)])
     }
 
     fn change_service(
@@ -207,29 +234,7 @@ impl App {
         let mut stopped = Vec::new();
         let mut started = Vec::new();
         let fresh = !exists(&exe)?;
-        let mut replace = |path: String, run_as: RunAs, data: &[u8], mode: u32| -> Result<()> {
-            let old = if exists(&path)? {
-                Some(match run_as {
-                    RunAs::Current => {
-                        protected_file(&path)?;
-                        read(&path, 128 << 20)?
-                    }
-                    RunAs::InstallationOwner => {
-                        crate::system::read_user(&path, 1024 * 1024, self.uid)?
-                    }
-                })
-            } else {
-                None
-            };
-            self.write(run_as, &path, data, mode)?;
-            backups.push(Backup {
-                path,
-                run_as,
-                data: old,
-                mode,
-            });
-            Ok(())
-        };
+        let mut applied = 0;
         let result = (|| -> Result<()> {
             for (service, state) in &services {
                 if fresh {
@@ -244,21 +249,28 @@ impl App {
                     stopped.push(service);
                 }
             }
-            replace(exe.clone(), RunAs::Current, binary, 0o755)?;
-            replace(
-                format!("{}/version", self.base),
-                RunAs::Current,
-                VERSION.as_bytes(),
-                0o644,
-            )?;
-            for (service, _) in &services {
-                replace(
-                    service.file.clone(),
-                    service.kind.run_as(),
-                    &service.xml(&exe)?,
-                    0o644,
-                )?;
+            let [(daemon, _), (agent, _)] = &services;
+            ensure!(
+                daemon.kind == DiskKind::Tmpfs && agent.kind == DiskKind::Apfs,
+                "服务部署顺序错误"
+            );
+            let version = format!("{}/version", self.base);
+            let daemon_xml = daemon.xml(&exe)?;
+            let system_files: [(&str, &[u8], u32); 3] = [
+                (&exe, binary, 0o755),
+                (&version, VERSION.as_bytes(), 0o644),
+                (&daemon.file, &daemon_xml, 0o644),
+            ];
+            for (path, _, mode) in system_files {
+                backups.push(Backup::capture(self, path, RunAs::Current, mode)?);
             }
+            atomic_batch(&system_files, || applied += 1)?;
+
+            // 用户目录仍由新部署的程序降权写入，不能与系统文件一起由 root 打开。
+            let owner = RunAs::InstallationOwner;
+            backups.push(Backup::capture(self, &agent.file, owner, 0o644)?);
+            self.write(owner, &agent.file, &agent.xml(&exe)?, 0o644)?;
+            applied += 1;
             for (service, _) in &services {
                 if activate && self.bootstrap(service)? == ServiceState::Loaded {
                     started.push(service);
@@ -276,7 +288,7 @@ impl App {
             for service in started {
                 restore(self.bootout(service).map(|_| ()));
             }
-            for backup in backups.into_iter().rev() {
+            for backup in backups.into_iter().take(applied).rev() {
                 restore(if let Some(bytes) = backup.data {
                     self.write(backup.run_as, &backup.path, &bytes, backup.mode)
                 } else {

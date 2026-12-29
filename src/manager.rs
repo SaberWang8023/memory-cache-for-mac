@@ -196,7 +196,11 @@ impl<'a> Plan<'a> {
 impl App {
     pub fn manage(&mut self, request: Request) -> Result<ManageOutcome> {
         let start = Instant::now();
-        let _lock = self.lock()?;
+        let _lock = if request.action == Action::Status {
+            self.status_lock()?
+        } else {
+            self.lock()?
+        };
         let locked = Instant::now();
         let config = self.load();
         if let Ok(config) = &config {

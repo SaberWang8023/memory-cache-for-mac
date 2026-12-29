@@ -146,3 +146,33 @@ fn service_query_failure_preserves_installed_files_and_loaded_services() -> Resu
     fixture.app.uninstall(false)?;
     Ok(())
 }
+
+#[test]
+fn batch_rejects_unsafe_targets_and_reports_partial_replacement() -> Result<()> {
+    use crate::system::atomic_batch;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::write(&first, "旧文件")?;
+    std::os::unix::fs::symlink(&first, &second)?;
+    let files: [(&str, &[u8], u32); 2] = [
+        (first.to_str().unwrap(), b"first", 0o755),
+        (second.to_str().unwrap(), b"second", 0o644),
+    ];
+    assert!(atomic_batch(&files, || panic!("不应替换文件")).is_err());
+    assert_eq!(fs::read_to_string(&first)?, "旧文件");
+    fs::remove_file(&second)?;
+    let mut count = 0;
+    // 第二次重命名前制造路径冲突，验证回滚范围及临时文件清理。
+    let result = atomic_batch(&files, || {
+        count += 1;
+        fs::create_dir(&second).unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(count, 1);
+    assert_eq!(fs::read(&first)?, b"first");
+    assert_eq!(first.metadata()?.permissions().mode() & 0o777, 0o755);
+    assert!(second.is_dir());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
+}

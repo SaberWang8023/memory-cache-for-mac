@@ -1,5 +1,5 @@
 use super::{DiskKind, apfs::valid_device};
-use crate::system::{App, exists, protected_file, read, read_user};
+use crate::system::{App, atomic_state, exists, protected_file, read, read_user};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -108,14 +108,18 @@ impl State {
     }
 }
 
+impl DiskKind {
+    pub fn state_file(self, base: &str) -> String {
+        match self {
+            Self::Tmpfs => format!("{base}/tmpfs.toml"),
+            Self::Apfs => format!("{base}/user/apfs.toml"),
+        }
+    }
+}
+
 impl App {
     pub fn state_path(&self, kind: DiskKind) -> String {
-        format!(
-            "{}/{}{}.toml",
-            self.base,
-            if kind == DiskKind::Apfs { "user/" } else { "" },
-            kind.name()
-        )
+        kind.state_file(&self.base)
     }
 
     pub fn current(&self, kind: DiskKind, boot: &str) -> Result<Option<State>> {
@@ -178,12 +182,14 @@ impl App {
             DiskPhase::Ready { .. } => "record ready",
         };
         self.timed(stage, || {
-            self.write(
-                kind.run_as(),
-                &self.state_path(kind),
-                toml::to_string(&state.record())?.as_bytes(),
-                0o644,
-            )
+            let path = self.state_path(kind);
+            let data = toml::to_string(&state.record())?;
+            if kind == DiskKind::Apfs && self.admin {
+                // 用户可写的 APFS 记录仍由降权子进程写入。
+                self.write(kind.run_as(), &path, data.as_bytes(), 0o644)
+            } else {
+                atomic_state(&path, data.as_bytes())
+            }
         })
     }
 }

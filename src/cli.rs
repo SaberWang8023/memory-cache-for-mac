@@ -87,7 +87,15 @@ pub fn run(args: &[&str]) -> Result<()> {
             }
             return Ok(());
         }
-        ["_write", path] if uid() != 0 => return atomic(path, &stdin_bytes()?, 0o644),
+        ["_write", path] if uid() != 0 => {
+            // 保持原有降权协议，只有固定的 APFS 运行记录可以使用写屏障。
+            let data = stdin_bytes()?;
+            return if *path == DiskKind::Apfs.state_file(system::BASE) {
+                system::atomic_state(path, &data)
+            } else {
+                atomic(path, &data, 0o644)
+            };
+        }
         ["setup"] if uid() != 0 => {
             return elevate(
                 env::current_exe()?

@@ -1,5 +1,5 @@
 use crate::disk::DiskKind;
-use crate::system::{App, atomic, confirm, elevate, protected_file, read};
+use crate::system::{App, atomic_batch, confirm, elevate, protected_file, read};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -107,15 +107,19 @@ pub fn relative(path: &str) -> Result<()> {
 impl Input {
     fn decode(raw: &[u8], template: &str) -> Result<Self> {
         let mut defaults: toml::Table = toml::from_str(template)?;
-        let input: toml::Table =
-            toml::from_str(std::str::from_utf8(raw)?).context("Invalid TOML syntax")?;
-        for (key, value) in input {
-            if let (Some(toml::Value::Table(table)), toml::Value::Table(fields)) =
-                (defaults.get_mut(&key), &value)
-            {
-                table.extend(fields.clone());
-            } else {
-                defaults.insert(key, value);
+        // 未修改的配置与内置模板相同，只需解析一次。
+        if !raw.is_empty() && raw != template.as_bytes() {
+            let input: toml::Table =
+                toml::from_str(std::str::from_utf8(raw)?).context("Invalid TOML syntax")?;
+            for (key, value) in input {
+                match (defaults.get_mut(&key), value) {
+                    (Some(toml::Value::Table(table)), toml::Value::Table(fields)) => {
+                        table.extend(fields);
+                    }
+                    (_, value) => {
+                        defaults.insert(key, value);
+                    }
+                }
             }
         }
         defaults
@@ -253,8 +257,13 @@ impl App {
             "invalid"
         };
         let path = self.config_path();
-        atomic(&format!("{path}.{suffix}"), &old, 0o644)?;
-        atomic(&path, data, 0o644)?;
+        atomic_batch(
+            &[
+                (&format!("{path}.{suffix}"), &old, 0o644),
+                (&path, data, 0o644),
+            ],
+            || {},
+        )?;
         println!("Saved the configuration to {path}. Running disks are unchanged.");
         Ok(())
     }
