@@ -30,6 +30,18 @@ struct Service {
 }
 
 impl Service {
+    fn state(&self, result: Result<Vec<u8>>) -> Result<ServiceState> {
+        let Err(error) = result else {
+            return Ok(ServiceState::Loaded);
+        };
+        // launchctl print 用 113 表示服务不存在，112 表示目标域不存在。
+        match error.downcast_ref::<CommandExit>() {
+            Some(CommandExit(113)) => Ok(ServiceState::Missing),
+            Some(CommandExit(112)) if self.kind == DiskKind::Apfs => Ok(ServiceState::Offline),
+            _ => Err(error).with_context(|| format!("Could not query {}", self.key())),
+        }
+    }
+
     fn key(&self) -> String {
         format!("{}/{LABEL}", self.domain)
     }
@@ -173,23 +185,17 @@ impl App {
     }
 
     fn service_state(&self, service: &Service) -> Result<ServiceState> {
-        match self.bytes(RunAs::Current, LAUNCH, &["print", &service.key()]) {
-            Ok(_) => Ok(ServiceState::Loaded),
-            // launchctl print 用 113 表示服务不存在，112 表示目标域不存在。
-            Err(error) => match error.downcast_ref::<CommandExit>() {
-                Some(CommandExit(113)) => Ok(ServiceState::Missing),
-                Some(CommandExit(112)) if service.kind == DiskKind::Apfs => {
-                    Ok(ServiceState::Offline)
-                }
-                _ => Err(error).with_context(|| format!("Could not query {}", service.key())),
-            },
-        }
+        service.state(self.bytes(RunAs::Current, LAUNCH, &["print", &service.key()]))
     }
 
     fn service_states(&self) -> Result<[(Service, ServiceState); 2]> {
         let [daemon, agent] = self.services();
-        let system = self.service_state(&daemon)?;
-        let gui = self.service_state(&agent)?;
+        let [system, gui] = self.query_pair(
+            LAUNCH,
+            [&["print", &daemon.key()], &["print", &agent.key()]],
+        );
+        let system = daemon.state(system)?;
+        let gui = agent.state(gui)?;
         Ok([(daemon, system), (agent, gui)])
     }
 

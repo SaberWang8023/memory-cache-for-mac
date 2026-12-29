@@ -12,7 +12,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -201,7 +201,11 @@ impl std::fmt::Display for CommandExit {
 
 impl std::error::Error for CommandExit {}
 
-fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+fn output(cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    collect_output(spawn_output(cmd, input)?)
+}
+
+fn spawn_output(mut cmd: Command, input: Option<&[u8]>) -> Result<(Command, Child)> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -215,6 +219,10 @@ fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
     if let Some(bytes) = input {
         child.stdin.take().unwrap().write_all(bytes)?;
     }
+    Ok((cmd, child))
+}
+
+fn collect_output((cmd, child): (Command, Child)) -> Result<Vec<u8>> {
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let message = format!(
@@ -228,6 +236,13 @@ fn output(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
         bail!("{message} ({})", out.status);
     }
     Ok(out.stdout)
+}
+
+fn parallel_queries(commands: [Command; 2]) -> [Result<Vec<u8>>; 2] {
+    // 两条只读命令先全部启动，再按原顺序收集结果。任一项失败也要回收另一项。
+    commands
+        .map(|cmd| spawn_output(cmd, None))
+        .map(|job| job.and_then(collect_output))
 }
 
 #[cfg(test)]
@@ -330,6 +345,13 @@ impl App {
         {
             output(self.command(run_as, program, args), None)
         }
+    }
+
+    pub fn query_pair(&self, program: &str, queries: [&[&str]; 2]) -> [Result<Vec<u8>>; 2] {
+        if cfg!(test) {
+            return queries.map(|args| self.bytes(RunAs::Current, program, args));
+        }
+        parallel_queries(queries.map(|args| self.command(RunAs::Current, program, args)))
     }
 
     fn command(&self, run_as: RunAs, program: &str, args: &[&str]) -> Command {
@@ -494,6 +516,30 @@ fn write_log(mut out: impl Write, level: Level, msg: impl std::fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_pair_keeps_results_in_order_after_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("不存在的命令");
+        let data = vec![42; 256 * 1024];
+        let file = root.path().join("输出");
+        fs::write(&file, &data)?;
+        let cat = || {
+            let mut cmd = Command::new("/bin/cat");
+            cmd.arg(&file);
+            cmd
+        };
+        let [failed, other] = parallel_queries([Command::new(missing), cat()]);
+        assert!(failed.is_err());
+        assert_eq!(other?, data);
+        let [first, failed] = parallel_queries([cat(), Command::new("/usr/bin/false")]);
+        assert_eq!(first?, data);
+        assert!(matches!(
+            failed.unwrap_err().downcast_ref::<CommandExit>(),
+            Some(CommandExit(1))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn logging_tolerates_closed_pipe() -> Result<()> {
