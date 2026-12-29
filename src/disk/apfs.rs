@@ -5,7 +5,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    ffi::{CStr, CString},
+    fs,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
+};
 
 const HDI: &str = "/usr/bin/hdiutil";
 const DISK: &str = "/usr/sbin/diskutil";
@@ -25,6 +30,68 @@ struct Volume {
 struct Store {
     #[serde(rename = "APFSPhysicalStore")]
     device: String,
+}
+
+impl Volume {
+    fn from_mount(path: &str) -> Option<Self> {
+        unsafe extern "C" {
+            fn ramdisk_apfs_volume(
+                fd: libc::c_int,
+                path: *const libc::c_char,
+                uuid: *mut u8,
+                store: *mut u8,
+            ) -> bool;
+        }
+        let dir = super::open_dir(path).ok()?;
+        let name = CString::new(path).ok()?;
+        let mut uuid = [0u8; 37];
+        let mut store = [0u8; 128];
+        // 对应 SDK 的 uuid_string_t 和 io_name_t，指针和目录描述符在调用期间有效。
+        if !unsafe {
+            ramdisk_apfs_volume(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                uuid.as_mut_ptr(),
+                store.as_mut_ptr(),
+            )
+        } {
+            return None;
+        }
+        fn field(value: &[u8]) -> Option<String> {
+            let text = CStr::from_bytes_until_nul(value).ok()?;
+            Some(text.to_str().ok()?.to_owned())
+        }
+        Some(Self {
+            path: path.to_owned(),
+            kind: "apfs".into(),
+            uuid: field(&uuid)?,
+            stores: vec![Store {
+                device: field(&store)?,
+            }],
+        })
+    }
+
+    fn verify(self, path: &str, device: &str) -> Result<String> {
+        ensure!(
+            self.kind == "apfs"
+                && self.path == path
+                && !self.uuid.is_empty()
+                && self.stores.len() == 1,
+            "The APFS volume does not match the expected configuration"
+        );
+        ensure!(valid_device(device), "Invalid RAM disk device identifier");
+        let prefix = format!("{}s", &device[5..]);
+        ensure!(
+            self.stores[0]
+                .device
+                .strip_prefix(&prefix)
+                .is_some_and(|n| !n.is_empty()
+                    && !n.starts_with('0')
+                    && n.bytes().all(|b| b.is_ascii_digit())),
+            "The APFS physical store does not match the expected device"
+        );
+        Ok(self.uuid)
+    }
 }
 
 #[derive(Deserialize)]
@@ -104,26 +171,23 @@ impl App {
 
     pub(super) fn apfs_identity(&self, path: &str, device: &str) -> Result<String> {
         ensure!(valid_device(device), "Invalid RAM disk device identifier");
-        let vol: Volume = plist::from_bytes(&self.bytes(
+        // 管理员进程仍通过原有的降权路径查询用户卷。
+        if !self.admin
+            && !cfg!(test)
+            && let Some(volume) = Volume::from_mount(path)
+        {
+            return volume.verify(path, device);
+        }
+        self.diskutil_identity(path, device)
+    }
+
+    fn diskutil_identity(&self, path: &str, device: &str) -> Result<String> {
+        let volume: Volume = plist::from_bytes(&self.bytes(
             RunAs::InstallationOwner,
             DISK,
             &["info", "-plist", path],
         )?)?;
-        ensure!(
-            vol.kind == "apfs" && vol.path == path && !vol.uuid.is_empty() && vol.stores.len() == 1,
-            "The APFS volume does not match the expected configuration"
-        );
-        let prefix = format!("{}s", &device[5..]);
-        ensure!(
-            vol.stores[0]
-                .device
-                .strip_prefix(&prefix)
-                .is_some_and(|n| !n.is_empty()
-                    && !n.starts_with('0')
-                    && n.bytes().all(|b| b.is_ascii_digit())),
-            "The APFS physical store does not match the expected device"
-        );
-        Ok(vol.uuid)
+        volume.verify(path, device)
     }
 
     fn detach(&self, state: &State, check: ImageCheck) -> Result<()> {
@@ -206,8 +270,56 @@ impl App {
         let check = if state.raw_inode().is_some() {
             ImageCheck::Blank
         } else {
+            // 普通用户查询可走原生路径，弹出前仍由 diskutil 独立核对卷和物理分区。
+            // 管理员的 current 已经执行了降权查询。
+            if !self.admin {
+                ensure!(
+                    self.diskutil_identity(&state.path, &state.device)? == state.identity()?,
+                    "Cannot proceed because the mount at {} has changed",
+                    state.path
+                );
+            }
             ImageCheck::PartitioningOrMounted
         };
         self.detach(state, check)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, os::unix::fs::symlink, process::Command};
+
+    #[test]
+    fn native_query_rejects_subdirectories_and_links() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?;
+        let link = path.join("link");
+        symlink("/", &link)?;
+        for candidate in [&path, &link] {
+            assert!(Volume::from_mount(candidate.to_str().unwrap()).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "只读核对 RAMDISK_TEST_APFS_MOUNT 指定的单分区 APFS 卷"]
+    fn native_query_matches_diskutil() -> Result<()> {
+        let path = env::var("RAMDISK_TEST_APFS_MOUNT")?;
+        ensure!(path.starts_with("/Volumes/"), "请提供卷挂载点的绝对路径");
+        let result = Command::new(DISK)
+            .args(["info", "-plist", &path])
+            .output()?;
+        ensure!(result.status.success(), "diskutil 查询失败");
+        let reference: Volume = plist::from_bytes(&result.stdout)?;
+        let native = Volume::from_mount(&path).context("无法通过原生接口确认此卷")?;
+        assert_eq!(native.path, reference.path);
+        assert_eq!(native.kind, reference.kind);
+        assert_eq!(native.uuid, reference.uuid);
+        assert_eq!(reference.stores.len(), 1);
+        assert_eq!(native.stores[0].device, reference.stores[0].device);
+        let (whole, _) = reference.stores[0].device.rsplit_once('s').unwrap();
+        assert!(native.verify(&path, &format!("/dev/{whole}0")).is_err());
+        Ok(())
     }
 }

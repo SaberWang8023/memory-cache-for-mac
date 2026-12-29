@@ -26,3 +26,6 @@ toml = "1"
 [profile.release]
 lto = "thin"
 strip = true
+
+[build-dependencies]
+cc = "1"
