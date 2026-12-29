@@ -1,0 +1,27 @@
+README.zh-CN.md
+  s_d829885345ef3e::t_77d1b0687cd3d1 41
+README.md
+  s_d829885345ef3e::t_77d1b0687cd3d1 41
+docs/releases/v1.0.3.md
+  s_d829885345ef3e::t_77d1b0687cd3d1 1-21
+Cargo.toml
+  s_d829885345ef3e::t_77d1b0687cd3d1 6
+Cargo.lock
+  s_d829885345ef3e::t_760ece9dd205e8 232,448
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ce8c35d6cf402764013fd5a71a09893e37fb8864",
+  "prompts": {},
+  "sessions": {
+    "s_d829885345ef3e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bfdc-8860-7560-a140-b5fb62c64fd5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
