@@ -1,0 +1,54 @@
+src/tests/mod.rs
+  s_59f83964ff9d88::t_5549d96e5f9f0e 4,44-91
+Cargo.toml
+  s_59f83964ff9d88::t_efd7c4e0fe768a 19
+src/manager.rs
+  s_59f83964ff9d88::t_b8891077aa57d8 199-203
+tests/prepare.rs
+  s_59f83964ff9d88::t_5549d96e5f9f0e 55-79
+src/system.rs
+  s_59f83964ff9d88::t_b8891077aa57d8 99,110-115,123,132,137-139,143-144,146-147,149-156,158-160,173,308-315,428-436,438-439,441-442,444
+  s_59f83964ff9d88::t_efd7c4e0fe768a 148,318-319,321
+  s_59f83964ff9d88::t_6445d2ebd7b032 134-135
+  s_59f83964ff9d88::t_ddec82d86e41fc 116-122,124-131,133,136,140-142,145,437
+src/tests/performance.rs
+  s_59f83964ff9d88::t_ebca6e8c23e0a0 6,50-76
+  s_59f83964ff9d88::t_5f0666f7869f94 1-5,7-49
+src/system/directories.rs
+  s_59f83964ff9d88::t_601af479b801da 32,36,39-43,74-82
+src/tests/setup.rs
+  s_59f83964ff9d88::t_5549d96e5f9f0e 149-178
+tests/performance.rs
+  s_59f83964ff9d88::t_ebca6e8c23e0a0 1-65
+src/config.rs
+  s_59f83964ff9d88::t_601af479b801da 115-122
+  s_59f83964ff9d88::t_f196eff3f66223 2,110-114,260-266
+src/disk/state.rs
+  s_59f83964ff9d88::t_b8891077aa57d8 2,111-119,122,185-192
+docs/performance.md
+  s_59f83964ff9d88::t_6a590731812323 1-61
+src/system/macos.rs
+  s_59f83964ff9d88::t_efd7c4e0fe768a 2-3,10-48,50-73
+  s_59f83964ff9d88::t_1f58f5a1dc5999 4-9,49,202-217
+  s_59f83964ff9d88::t_fb8c9ebe88a6ba 218
+src/cli.rs
+  s_59f83964ff9d88::t_a3f5ccf313fc84 90-98
+src/setup.rs
+  s_59f83964ff9d88::t_3ef7dd1faabb82 3-5,67-88,128,134-140,189-193,237,252-265,267-273,291
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2a71e43079100117208958aa3b42828664aef789",
+  "prompts": {},
+  "sessions": {
+    "s_59f83964ff9d88": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bfb4-2cc6-7371-9a73-77654a766edc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
