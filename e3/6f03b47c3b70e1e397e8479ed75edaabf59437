@@ -1,0 +1,35 @@
+src/system/apfs.c
+  s_59f83964ff9d88::t_483801fd2b6281 1-9,13-63,65-68,71,75-76,78,82-84,92-102,104-105,108-113
+  s_59f83964ff9d88::t_891c44541bdf46 10-12,70,72-74,77,79-81,85-91,103,106-107
+  s_59f83964ff9d88::t_e9405d6b2146f6 64,69
+Cargo.toml
+  s_59f83964ff9d88::t_483801fd2b6281 29-31
+build.rs
+  s_59f83964ff9d88::t_483801fd2b6281 1-6
+src/disk/apfs.rs
+  s_59f83964ff9d88::t_26750a3351ae3b 8-13,35-59,64-81,83-96,174-180,185,190
+  s_59f83964ff9d88::t_891c44541bdf46 60-63,82,181-184,273-281
+  s_59f83964ff9d88::t_5e24b3e5d0faa6 287-325
+docs/performance.md
+  s_59f83964ff9d88::t_ca6fc6116e78b5 5,11-21,45,87
+  s_59f83964ff9d88::t_ac473038a748fc 23-41,76-79
+  s_59f83964ff9d88::t_ed594d877f3d1e 22,80-81
+Cargo.lock
+  s_59f83964ff9d88::t_8bc941102776be 32-41,105-110,235,308-313
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e36f03b47c3b70e1e397e8479ed75edaabf59437",
+  "prompts": {},
+  "sessions": {
+    "s_59f83964ff9d88": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bfb4-2cc6-7371-9a73-77654a766edc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
