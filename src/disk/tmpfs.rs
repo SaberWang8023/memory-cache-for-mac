@@ -1,4 +1,4 @@
-use super::{DiskKind, DiskPhase, Mount, State, open_dir};
+use super::{DiskKind, DiskPhase, Mount, MountCheck, State, open_dir};
 use crate::{
     config::Disk,
     system::{App, RunAs, exists},
@@ -70,7 +70,7 @@ impl App {
             return Err(error);
         }
         let identity = self
-            .identity(DiskKind::Tmpfs, &disk.path, "")
+            .identity(DiskKind::Tmpfs, &disk.path, "", MountCheck::Normal)
             .with_context(|| {
                 format!(
                     "Skipped unmounting {} because the mount could not be verified",
@@ -80,7 +80,7 @@ impl App {
         state.phase = DiskPhase::Initializing { identity };
         if let Err(error) = self.record(DiskKind::Tmpfs, &state) {
             let cleanup = self
-                .verify_identity(DiskKind::Tmpfs, &state)
+                .verify_identity(DiskKind::Tmpfs, &state, MountCheck::BeforeStop)
                 .and_then(|_| self.unmount_tmpfs(&state.path))
                 .and_then(|_| self.clear_tmpfs_intent(&state.path));
             if let Err(other) = cleanup {

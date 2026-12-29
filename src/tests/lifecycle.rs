@@ -95,6 +95,30 @@ fn retry_partial_initialization() -> Result<()> {
 }
 
 #[test]
+fn apfs_stop_queries_diskutil_once_per_check_on_fallback() -> Result<()> {
+    for admin in [false, true] {
+        let mut fixture = Fixture::ready();
+        fixture.app.admin = admin;
+        fixture.set("tmpfs.enabled=false\napfs.enabled=true");
+        fixture.run("start apfs")?;
+
+        // 模拟计划生成后卷被替换，停盘前必须重新核对身份。
+        let planned = fixture.app.current(Apfs, "0")?.unwrap();
+        fixture.mac.borrow_mut().changed = true;
+        assert!(fixture.app.stop(Apfs, &planned).is_err());
+        assert!(fixture.mac.borrow().attached);
+
+        fixture.mac.borrow_mut().changed = false;
+        fixture.mac.borrow_mut().diskutil_info_calls = 0;
+        fixture.run("stop apfs --yes")?;
+        // 原生查询不可用时，生成计划和实际停盘各查询一次。
+        assert_eq!(fixture.mac.borrow().diskutil_info_calls, 2);
+        assert!(!fixture.mac.borrow().attached);
+    }
+    Ok(())
+}
+
+#[test]
 fn apfs_safety_and_no_elevation() -> Result<()> {
     let mut fixture = Fixture::ready();
     fixture.app.admin = false;

@@ -25,6 +25,7 @@ pub(super) struct Mac {
     pub(super) tmp: String,
     pub(super) apfs: String,
     pub(super) images: usize,
+    pub(super) diskutil_info_calls: usize,
     pub(super) attached: bool,
     uri: String,
     pub(super) info_failures: usize,
@@ -145,6 +146,7 @@ impl Mac {
             ("/usr/sbin/diskutil", ["info", "-plist", path]) => {
                 assert!(as_owner);
                 assert_eq!(*path, self.apfs);
+                self.diskutil_info_calls += 1;
                 let uuid = if self.changed { "other" } else { "uuid" };
                 let dev = if self.wrong_store {
                     "disk420s2"

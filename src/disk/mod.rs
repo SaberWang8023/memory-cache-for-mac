@@ -21,6 +21,12 @@ pub enum DiskKind {
     Apfs,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MountCheck {
+    Normal,
+    BeforeStop,
+}
+
 impl DiskKind {
     pub const ALL: [Self; 2] = [Self::Tmpfs, Self::Apfs];
 
@@ -96,17 +102,27 @@ impl App {
         Ok(())
     }
 
-    fn identity(&self, kind: DiskKind, path: &str, device: &str) -> Result<String> {
+    fn identity(
+        &self,
+        kind: DiskKind,
+        path: &str,
+        device: &str,
+        check: MountCheck,
+    ) -> Result<String> {
         self.check_mount(kind, path)?;
         match kind {
             DiskKind::Tmpfs => self.tmpfs_identity(path),
+            // 停盘前直接用 diskutil 复核，避免原生查询回退后再查一次。
+            DiskKind::Apfs if check == MountCheck::BeforeStop => {
+                self.diskutil_identity(path, device)
+            }
             DiskKind::Apfs => self.apfs_identity(path, device),
         }
     }
 
-    fn verify_identity(&self, kind: DiskKind, state: &State) -> Result<()> {
+    fn verify_identity(&self, kind: DiskKind, state: &State, check: MountCheck) -> Result<()> {
         ensure!(
-            self.identity(kind, &state.path, &state.device)? == state.identity()?,
+            self.identity(kind, &state.path, &state.device, check)? == state.identity()?,
             "Cannot proceed because the mount at {} has changed",
             state.path
         );
@@ -148,7 +164,7 @@ impl App {
             self.prepare_directories(&disk.path, &disk.directories, disk.exclude_from_spotlight)
         })?;
         if disk.exclude_from_spotlight {
-            self.verify_identity(kind, state)?;
+            self.verify_identity(kind, state, MountCheck::Normal)?;
             if let Err(e) = self.timed("mdutil", || {
                 self.run(
                     kind.run_as(),
@@ -185,7 +201,9 @@ impl App {
 
     pub fn stop(&self, kind: DiskKind, state: &State) -> Result<()> {
         ensure!(
-            self.current(kind, &state.boot)?.as_ref() == Some(state),
+            self.current_for(kind, &state.boot, MountCheck::BeforeStop)?
+                .as_ref()
+                == Some(state),
             "Unmount canceled because the disk state has changed"
         );
         match kind {

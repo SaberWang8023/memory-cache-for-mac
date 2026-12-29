@@ -1,4 +1,4 @@
-use super::{DiskKind, apfs::valid_device};
+use super::{DiskKind, MountCheck, apfs::valid_device};
 use crate::system::{App, atomic_state, exists, protected_file, read, read_user};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -123,11 +123,20 @@ impl App {
     }
 
     pub fn current(&self, kind: DiskKind, boot: &str) -> Result<Option<State>> {
-        self.read_current(kind, boot)
+        self.current_for(kind, boot, MountCheck::Normal)
+    }
+
+    pub(super) fn current_for(
+        &self,
+        kind: DiskKind,
+        boot: &str,
+        check: MountCheck,
+    ) -> Result<Option<State>> {
+        self.read_current(kind, boot, check)
             .with_context(|| format!("Could not verify the status of {}", kind.name()))
     }
 
-    fn read_current(&self, kind: DiskKind, boot: &str) -> Result<Option<State>> {
+    fn read_current(&self, kind: DiskKind, boot: &str, check: MountCheck) -> Result<Option<State>> {
         let file = self.state_path(kind);
         if !exists(&file)? {
             return Ok(None);
@@ -170,7 +179,7 @@ impl App {
             "Unverified tmpfs mount at {}. Inspect it manually or back up your data and restart your Mac.",
             state.path
         );
-        self.verify_identity(kind, &state)?;
+        self.verify_identity(kind, &state, check)?;
         Ok(Some(state))
     }
 

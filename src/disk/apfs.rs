@@ -1,4 +1,4 @@
-use super::{DiskKind, DiskPhase, State};
+use super::{DiskKind, DiskPhase, MountCheck, State};
 use crate::{
     config::Disk,
     system::{App, RunAs, exists},
@@ -181,7 +181,7 @@ impl App {
         self.diskutil_identity(path, device)
     }
 
-    fn diskutil_identity(&self, path: &str, device: &str) -> Result<String> {
+    pub(super) fn diskutil_identity(&self, path: &str, device: &str) -> Result<String> {
         let volume: Volume = plist::from_bytes(&self.bytes(
             RunAs::InstallationOwner,
             DISK,
@@ -241,7 +241,12 @@ impl App {
                 DISK,
                 &["partitionDisk", &attached.device, "GPT", "APFS", name, "0"],
             )?;
-            let identity = self.identity(DiskKind::Apfs, &disk.path, &attached.device)?;
+            let identity = self.identity(
+                DiskKind::Apfs,
+                &disk.path,
+                &attached.device,
+                MountCheck::Normal,
+            )?;
             let mounted = State {
                 phase: DiskPhase::Initializing { identity },
                 ..attached.clone()
@@ -270,15 +275,6 @@ impl App {
         let check = if state.raw_inode().is_some() {
             ImageCheck::Blank
         } else {
-            // 普通用户查询可走原生路径，弹出前仍由 diskutil 独立核对卷和物理分区。
-            // 管理员的 current 已经执行了降权查询。
-            if !self.admin {
-                ensure!(
-                    self.diskutil_identity(&state.path, &state.device)? == state.identity()?,
-                    "Cannot proceed because the mount at {} has changed",
-                    state.path
-                );
-            }
             ImageCheck::PartitioningOrMounted
         };
         self.detach(state, check)
