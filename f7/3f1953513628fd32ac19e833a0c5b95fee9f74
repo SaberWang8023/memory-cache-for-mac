@@ -1,0 +1,33 @@
+src/disk/mod.rs
+  s_4cb0a8e2c28090::t_77432cb1511bf1 24-29,115,123,125,167
+  s_4cb0a8e2c28090::t_40bf7b65ded5ca 105-111,116-118,204-206
+src/disk/state.rs
+  s_4cb0a8e2c28090::t_77432cb1511bf1 1,126-128,135,139,182
+  s_4cb0a8e2c28090::t_40bf7b65ded5ca 129-134
+src/disk/apfs.rs
+  s_4cb0a8e2c28090::t_40bf7b65ded5ca 244-249
+  s_4cb0a8e2c28090::t_77432cb1511bf1 1,184
+src/tests/fixture.rs
+  s_4cb0a8e2c28090::t_045488581eec62 28,149
+src/tests/lifecycle.rs
+  s_4cb0a8e2c28090::t_045488581eec62 98-120
+  s_4cb0a8e2c28090::t_bfabf4201d5b86 97
+src/disk/tmpfs.rs
+  s_4cb0a8e2c28090::t_77432cb1511bf1 1,73,83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f73f1953513628fd32ac19e833a0c5b95fee9f74",
+  "prompts": {},
+  "sessions": {
+    "s_4cb0a8e2c28090": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bfd5-b8bd-7570-9157-4015212cf5f0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
