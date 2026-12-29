@@ -1,0 +1,26 @@
+src/system.rs
+  s_59f83964ff9d88::t_5be40916d62cfa 537-540
+  s_59f83964ff9d88::t_0f4d279c0f66d7 15,204-208,222-225,241-247,350-354
+  s_59f83964ff9d88::t_aed906315fa673 355,521-536,541-543
+  s_59f83964ff9d88::t_1ca44001158a86 356,520
+src/setup.rs
+  s_59f83964ff9d88::t_0f4d279c0f66d7 33-44,188,193-198
+docs/performance.md
+  s_59f83964ff9d88::t_888c9eed7fdf48 21-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fccb8ea1fdeaec861368b85004a9f64e5449a60d",
+  "prompts": {},
+  "sessions": {
+    "s_59f83964ff9d88": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bfb4-2cc6-7371-9a73-77654a766edc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "SaberWang <saberwang8023@163.com>"
+    }
+  }
+}
