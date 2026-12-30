@@ -1,19 +1,22 @@
 mod apfs;
 mod state;
+mod status;
 mod tmpfs;
 
 use crate::{
     config::{Disk, Level, relative},
+    i18n::tr,
     system::{App, Mount, RunAs, exists},
 };
 use anyhow::{Context, Result, ensure};
 use state::DiskPhase;
-pub use state::State;
+pub use state::{LiveDisk, State};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
+pub use tmpfs::tmpfs_mount_point;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskKind {
@@ -38,14 +41,18 @@ impl DiskKind {
     }
 
     pub fn relative_mount<'a>(self, base: &str, path: &'a str) -> Result<&'a str> {
-        let rel = path
-            .strip_prefix(&format!("{base}/"))
-            .with_context(|| format!("The mount point must be under {base}"))?;
+        let rel = path.strip_prefix(&format!("{base}/")).with_context(|| {
+            format!(
+                "{} {base}",
+                tr("挂载点必须位于此目录下", "The mount point must be under")
+            )
+        })?;
         relative(rel)?;
         ensure!(
             path.len() < 1024
                 && (self == Self::Tmpfs || (!rel.contains('/') && !rel.starts_with('-'))),
-            "Invalid mount path or volume name: {path}"
+            "{} {path}",
+            tr("挂载路径或卷名无效", "Invalid mount path or volume name:")
         );
         Ok(rel)
     }
@@ -63,6 +70,35 @@ fn open_dir(path: &str) -> Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
         .open(path)?)
+}
+
+impl State {
+    pub fn check_new_mount_path(&self, path: &str) -> Result<()> {
+        let path = Path::new(path);
+        let mounted = Path::new(&self.path);
+        let problem = tr(
+            "新挂载点在当前盘内。请选用当前盘以外的路径。",
+            "The new mount point is inside the current disk. Choose a path outside the disk.",
+        );
+        ensure!(!path.starts_with(mounted), problem);
+        if !exists(&self.path)? {
+            return Ok(());
+        }
+
+        // 文件系统可能忽略大小写或规范化 Unicode。用祖先目录的实际身份复核。
+        let active = fs::symlink_metadata(mounted)?;
+        for ancestor in path.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => ensure!(
+                    (metadata.dev(), metadata.ino()) != (active.dev(), active.ino()),
+                    problem
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl App {
@@ -90,13 +126,18 @@ impl App {
     pub fn available(&self, path: &str) -> Result<()> {
         ensure!(
             self.mounted(path)?.is_none(),
-            "Mount point already in use: {path}"
+            "{} {path}",
+            tr("挂载点已占用", "Mount point already in use:")
         );
         if exists(path)? {
             let _dir = open_dir(path)?;
             ensure!(
                 fs::read_dir(path)?.next().is_none(),
-                "Refusing to mount over a nonempty directory: {path}"
+                "{} {path}",
+                tr(
+                    "不能挂载到非空目录",
+                    "Refusing to mount over a nonempty directory:"
+                )
             );
         }
         Ok(())
@@ -146,26 +187,26 @@ impl App {
         }
     }
 
-    pub fn finish(&self, kind: DiskKind, disk: &Disk, state: &State) -> Result<()> {
+    pub fn finish(&self, kind: DiskKind, state: &State) -> Result<()> {
+        let directories = state
+            .directories
+            .as_ref()
+            .context("Missing initialization snapshot")?;
         ensure!(
-            disk.path == state.path && disk.mib == state.mib,
-            "Initialization is incomplete. Restore the original path and size or run 'ramdisk restart {}'.",
-            kind.name()
-        );
-        ensure!(
-            self.current(kind, &state.boot)?.as_ref() == Some(state),
+            state.needs_initialization()
+                && self.current(kind, &state.boot)?.as_ref() == Some(state),
             "Could not verify the mount at {}",
-            disk.path
+            state.path
         );
         if kind == DiskKind::Tmpfs {
             self.timed("tmpfs permissions", || self.initialize_tmpfs(state))?;
         }
         self.timed("directories and marker", || {
-            self.prepare_directories(&disk.path, &disk.directories, disk.exclude_from_spotlight)
+            self.prepare_directories(&state.path, directories, state.exclude_from_spotlight)
         })?;
-        if disk.exclude_from_spotlight {
+        if state.exclude_from_spotlight {
             self.verify_identity(kind, state, MountCheck::Normal)?;
-            if let Err(e) = self.timed("mdutil", || {
+            if let Err(error) = self.timed("mdutil", || {
                 self.run(
                     kind.run_as(),
                     "/usr/bin/mdutil",
@@ -174,7 +215,13 @@ impl App {
             }) {
                 self.log(
                     Level::Warn,
-                    format_args!("Could not disable Spotlight indexing: {e}"),
+                    format_args!(
+                        "{}: {error:#}",
+                        tr(
+                            "无法关闭 Spotlight 索引",
+                            "Could not disable Spotlight indexing"
+                        )
+                    ),
                 );
             }
         }
@@ -184,18 +231,10 @@ impl App {
                 phase: DiskPhase::Ready {
                     identity: state.identity()?.to_owned(),
                 },
+                directories: None,
                 ..state.clone()
             },
         )?;
-        self.log(
-            Level::Info,
-            format_args!(
-                "Started {} ({} MiB at {})",
-                kind.name(),
-                state.mib,
-                state.path
-            ),
-        );
         Ok(())
     }
 
@@ -207,7 +246,10 @@ impl App {
             "Unmount canceled because the disk state has changed"
         );
         match kind {
-            DiskKind::Tmpfs => self.unmount_tmpfs(&state.path)?,
+            DiskKind::Tmpfs => {
+                self.unmount_tmpfs(&state.path)?;
+                self.clean_tmpfs_mount_point(state);
+            }
             DiskKind::Apfs => self.stop_apfs(state)?,
         }
         self.remove(kind.run_as(), &self.state_path(kind))?;

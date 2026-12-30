@@ -4,7 +4,7 @@ mod macos;
 pub(crate) use directories::prepare;
 pub(crate) use macos::Mount;
 
-use crate::config::Level;
+use crate::{config::Level, i18n::tr};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
@@ -36,30 +36,32 @@ pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub fn confirm(message: &str) -> Result<()> {
-    eprintln!("{message} Type 'yes' to confirm. Any other input cancels the operation.");
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    ensure!(line.trim() == "yes", "Operation canceled");
-    Ok(())
-}
-
 pub fn protected_file(path: &str) -> Result<()> {
     protected(path, |metadata| metadata.is_file() && metadata.nlink() == 1)
 }
 
-fn protected_dir(path: &str) -> Result<()> {
+pub(crate) fn protected_dir(path: &str) -> Result<()> {
     protected(path, fs::Metadata::is_dir)
 }
 
 fn protected(path: &str, valid_type: impl FnOnce(&fs::Metadata) -> bool) -> Result<()> {
     let m = fs::symlink_metadata(path).with_context(|| {
-        format!("Could not read {path}. Check that 'ramdisk setup' completed successfully")
+        format!(
+            "{} {path}",
+            tr(
+                "无法读取，请检查 ramdisk init 是否成功完成。",
+                "Check that 'ramdisk init' completed successfully. Cannot read"
+            )
+        )
     })?;
     let owner = if cfg!(test) { uid() } else { 0 };
     ensure!(
         valid_type(&m) && m.uid() == owner && m.mode() & 0o022 == 0,
-        "{path} must be owned by root, must not be a link, and must not be writable by the group or other users"
+        "{path} {}",
+        tr(
+            "必须归 root 所有，不能是链接，且不允许组或其他用户写入。",
+            "must be owned by root, must not be a link, and must not be writable by the group or other users"
+        )
     );
     Ok(())
 }
@@ -113,36 +115,6 @@ pub fn atomic(path: &str, data: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-// 多个文件仍按顺序逐个替换。调用方只回滚已经替换成功的文件。
-pub fn atomic_batch(files: &[(&str, &[u8], u32)], mut committed: impl FnMut()) -> Result<()> {
-    let mut staged = Vec::with_capacity(files.len());
-    for &(path, data, mode) in files {
-        let temp = staged_file(path, data, mode)?;
-        let device = temp.as_file().metadata()?.dev();
-        staged.push((path, temp, device));
-    }
-    // macOS fcntl(2) 保证 F_FULLFSYNC 会刷新同一设备上此前已 fsync 的数据。
-    // 每台设备的最后一个文件单独做全量刷新，全部同步成功后才发布任何目标文件。
-    for (i, (_, temp, device)) in staged.iter().enumerate() {
-        if staged[i + 1..].iter().any(|(_, _, dev)| dev == device) {
-            sync_file(temp.as_file())?;
-        } else {
-            temp.as_file().sync_all()?;
-        }
-    }
-    for (path, temp, _) in staged {
-        // PersistError 持有临时文件，回滚前先释放它。
-        temp.persist(path).map_err(|error| error.error)?;
-        committed();
-    }
-    Ok(())
-}
-
-fn sync_file(file: &File) -> Result<()> {
-    rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?;
-    Ok(())
-}
-
 pub fn atomic_state(path: &str, data: &[u8]) -> Result<()> {
     let temp = staged_file(path, data, 0o644)?;
     macos::sync_state(temp.as_file())?;
@@ -173,8 +145,17 @@ fn staged_file(path: &str, data: &[u8], mode: u32) -> Result<tempfile::NamedTemp
     Ok(temp)
 }
 
-pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()> {
+pub fn elevate(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    non_interactive: bool,
+) -> Result<()> {
     let mut cmd = Command::new("/usr/bin/sudo");
+    if non_interactive {
+        cmd.arg("-n");
+    }
+    cmd.env("LC_ALL", tr("zh_CN.UTF-8", "en_US.UTF-8"));
     cmd.arg("--").arg(program).args(args);
     if input.is_some() {
         cmd.stdin(Stdio::piped());
@@ -183,9 +164,24 @@ pub fn elevate(program: &str, args: &[&str], input: Option<&[u8]>) -> Result<()>
     if let Some(data) = input {
         child.stdin.take().unwrap().write_all(data)?;
     }
+    let status = child.wait()?;
+    use std::os::unix::process::ExitStatusExt;
+    if status.code() == Some(2) {
+        return Err(crate::args::UsageError::new(tr(
+            "管理员命令参数无效",
+            "Invalid arguments to privileged command",
+        ))
+        .into());
+    }
+    if status.code() == Some(130) || status.signal() == Some(libc::SIGINT) {
+        return Err(crate::ui::Interrupted.into());
+    }
     ensure!(
-        child.wait()?.success(),
-        "The administrative operation did not complete"
+        status.success(),
+        tr(
+            "管理员操作未完成，请检查授权",
+            "Administrative operation failed. Check authorization."
+        )
     );
     Ok(())
 }
@@ -286,16 +282,29 @@ impl App {
         let target = if setup && !exists(&owner)? {
             ensure!(
                 actor != 0,
-                "Run 'ramdisk setup' as the user who will manage the RAM disks"
+                tr(
+                    "请用管理内存盘的普通账户执行 ramdisk init。",
+                    "Run 'ramdisk init' as the user who will manage the RAM disk"
+                )
             );
             actor
         } else {
+            ensure!(
+                exists(BASE)?,
+                tr(
+                    "尚未初始化，请运行 ramdisk init",
+                    "Not installed. Run ramdisk init."
+                )
+            );
             protected_dir(BASE)?;
             protected_file(&owner)?;
             let id = fs::read_to_string(&owner)?.trim().parse::<u32>()?;
             ensure!(
                 id != 0 && (actor == 0 || actor == id),
-                "Only the user who installed ramdisk can manage the RAM disks"
+                tr(
+                    "仅安装账户可管理内存盘",
+                    "Only the user who installed ramdisk can manage the RAM disk"
+                )
             );
             id
         };
@@ -309,7 +318,7 @@ impl App {
             device_dir: "/dev".into(),
             tmpfs: fs::metadata("/sbin/mount_tmpfs")
                 .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0),
-            level: Level::Info,
+            level: Level::Warn,
             #[cfg(test)]
             mock: Box::new(|_, _, _| bail!("测试中禁止执行系统命令")),
         })
@@ -503,14 +512,18 @@ impl App {
     }
 }
 
-fn write_log(mut out: impl Write, level: Level, msg: impl std::fmt::Display) {
-    let label = match level {
-        Level::Error | Level::Warn => "warn",
-        Level::Info => "info",
-        Level::Debug => "debug",
-    };
+pub(crate) fn write_log(mut out: impl Write, level: Level, msg: impl std::fmt::Display) {
+    let label = level.name();
     // 日志管道可能提前关闭，不能因此打断挂载后的身份核验和状态写入。
-    let _ = writeln!(out, "[{label}] {msg}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "[{}.{:03}] [{label}] {msg}",
+        now.as_secs(),
+        now.subsec_millis()
+    );
 }
 
 #[cfg(test)]

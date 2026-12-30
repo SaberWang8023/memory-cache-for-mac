@@ -1,7 +1,9 @@
 use crate::{
-    config::{Config, Disk, Level, capacity},
-    disk::{DiskKind, State},
-    system::{App, confirm},
+    config::{Config, Level},
+    disk::{DiskKind, LiveDisk, State},
+    i18n::tr,
+    system::App,
+    ui,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::time::Instant;
@@ -12,13 +14,12 @@ pub enum Action {
     Stop,
     Restart,
     Status,
-    Auto,
 }
 
 pub struct Request {
     pub action: Action,
-    pub target: Option<DiskKind>,
     pub yes: bool,
+    pub non_interactive: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,330 +28,256 @@ pub enum ManageOutcome {
     NeedsAdmin,
 }
 
-enum DiskAction<'a> {
-    Keep,
-    Stop(State),
-    Start(&'a Disk),
-    Restart(State, &'a Disk),
-    Resume(State, &'a Disk),
+enum Operation<'a> {
+    Keep(Option<&'a State>),
+    Stop(DiskKind, &'a State),
+    Resume(DiskKind, &'a State),
+    Create(&'a Config, Option<&'a State>),
 }
 
-impl DiskAction<'_> {
+impl Operation<'_> {
+    fn kind(&self) -> Option<DiskKind> {
+        match self {
+            Self::Keep(_) => None,
+            Self::Stop(kind, _) | Self::Resume(kind, _) => Some(*kind),
+            Self::Create(config, _) => Some(config.kind),
+        }
+    }
+
     fn stopping(&self) -> Option<&State> {
         match self {
-            Self::Stop(state) | Self::Restart(state, _) => Some(state),
+            Self::Stop(_, state) => Some(state),
+            Self::Create(_, current) => *current,
             _ => None,
         }
     }
 
-    fn creating(&self) -> Option<&Disk> {
+    fn execute(self, app: &App, boot: &str, auto: bool) -> Result<()> {
         match self {
-            Self::Start(disk) | Self::Restart(_, disk) => Some(disk),
-            _ => None,
-        }
-    }
-
-    fn change_mib(&self) -> i64 {
-        let added = self.creating().map_or(0, |disk| disk.mib);
-        let removed = self.stopping().map_or(0, |state| state.mib);
-        added as i64 - removed as i64
-    }
-}
-
-struct DiskPlan<'a> {
-    kind: DiskKind,
-    action: DiskAction<'a>,
-}
-
-#[derive(Default)]
-struct Plan<'a> {
-    steps: Vec<DiskPlan<'a>>,
-    live_mib: u64,
-    limit_mib: u64,
-    failed: bool,
-}
-
-impl<'a> Plan<'a> {
-    fn for_stop(app: &App, target: Option<DiskKind>, boot: &str) -> Result<Self> {
-        let mut plan = Self::default();
-        for kind in DiskKind::ALL {
-            if target.is_some_and(|selected| selected != kind) {
-                continue;
+            Self::Keep(Some(state)) if !auto => {
+                println!(
+                    "{} {}",
+                    tr("盘已在运行", "Disk already running at"),
+                    state.path
+                );
             }
-            if let Some(state) = app.current(kind, boot)? {
-                plan.live_mib += state.mib;
-                plan.steps.push(DiskPlan {
-                    kind,
-                    action: DiskAction::Stop(state),
-                });
+            Self::Keep(None) if !auto => println!("{}", tr("盘已停止。", "Disk is stopped.")),
+            Self::Keep(_) => {}
+            Self::Stop(kind, state) => {
+                app.stop(kind, state)?;
+                println!("{} {}", tr("已停止", "Stopped"), state.target());
             }
-        }
-        Ok(plan)
-    }
-
-    fn for_start(app: &App, request: &Request, boot: &str, config: &'a Config) -> Result<Self> {
-        let mut plan = Self {
-            limit_mib: config.limit,
-            ..Self::default()
-        };
-        for kind in DiskKind::ALL {
-            let name = kind.name();
-            // 单盘启动也要把另一盘的实际占用计入总量。
-            let state = app.current(kind, boot)?;
-            plan.live_mib += state.as_ref().map_or(0, |disk| disk.mib);
-            if request.target.is_some_and(|target| target != kind) {
-                continue;
+            Self::Resume(kind, state) => {
+                app.finish(kind, state)?;
+                if auto {
+                    app.log(
+                        Level::Info,
+                        format_args!("Disk initialization completed at {}", state.path),
+                    );
+                } else {
+                    println!(
+                        "{} {}",
+                        tr("已完成盘的初始化", "Disk initialization completed at"),
+                        state.path
+                    );
+                }
             }
-            match app.plan_disk(kind, request, config.disk(kind), state) {
-                Ok(DiskAction::Keep) => {}
-                Ok(action) => plan.steps.push(DiskPlan { kind, action }),
-                Err(error) => {
-                    eprintln!("Startup checks failed for {name}: {error:#}");
-                    plan.failed = true;
+            Self::Create(config, current) => {
+                if let Some(state) = current {
+                    app.stop(config.kind, state)?;
+                }
+                let started = app
+                    .create(config.kind, &config.disk, boot)
+                    .and_then(|state| app.finish(config.kind, &state));
+                if current.is_some() {
+                    started.with_context(|| {
+                        tr(
+                            "原盘已卸载，盘内数据已清空。重新创建失败。",
+                            "The old disk was unmounted and its data was erased. Recreation failed.",
+                        )
+                    })?;
+                } else {
+                    started?;
+                }
+                if auto {
+                    app.log(
+                        Level::Info,
+                        format_args!("Started {} ({} MiB)", config.disk.path, config.disk.mib),
+                    );
+                } else {
+                    println!(
+                        "{} {} ({} MiB)",
+                        tr("已启动", "Started"),
+                        config.disk.path,
+                        config.disk.mib
+                    );
                 }
             }
         }
-        plan.check_capacity()?;
-        Ok(plan)
-    }
-
-    fn check_capacity(&self) -> Result<()> {
-        let mut projected = self.live_mib;
-        let mut creating = false;
-        for step in &self.steps {
-            if let Some(state) = step.action.stopping() {
-                projected -= state.mib;
-            }
-            if let Some(disk) = step.action.creating() {
-                projected += disk.mib;
-                creating = true;
-            }
-        }
-        if creating {
-            capacity(projected, self.limit_mib)?;
-        }
-        Ok(())
-    }
-
-    fn confirm(&self) -> Result<()> {
-        let paths: Vec<_> = self
-            .steps
-            .iter()
-            .filter_map(|step| step.action.stopping().map(State::target))
-            .collect();
-        if !paths.is_empty() {
-            confirm(&format!(
-                "Unmounting {} will permanently erase all data on the selected disks.",
-                paths.join(", ")
-            ))?;
-        }
-        Ok(())
-    }
-
-    fn execute(mut self, app: &App, boot: &str) -> Result<()> {
-        // 缩容和停盘先执行。旧盘卸载失败时保留其占用，扩容前重新计算。
-        self.steps.sort_by_key(|step| step.action.change_mib());
-        for step in self.steps {
-            let kind = step.kind;
-            let name = kind.name();
-            let action = step.action;
-            if let Some(disk) = action.creating() {
-                let released = action.stopping().map_or(0, |state| state.mib);
-                if let Err(error) = capacity(self.live_mib - released + disk.mib, self.limit_mib) {
-                    eprintln!("Cannot create {name}: {error:#}");
-                    self.failed = true;
-                    continue;
-                }
-            }
-            if let Some(state) = action.stopping() {
-                if let Err(error) = app.stop(kind, state) {
-                    eprintln!("Failed to unmount {name}: {error:#}");
-                    self.failed = true;
-                    continue;
-                }
-                self.live_mib -= state.mib;
-            }
-            let result = match action {
-                DiskAction::Start(disk) | DiskAction::Restart(_, disk) => {
-                    // 创建失败也可能留下待清理的设备，本轮继续预留这部分容量。
-                    self.live_mib += disk.mib;
-                    app.create(kind, disk, boot)
-                        .and_then(|state| app.finish(kind, disk, &state))
-                }
-                DiskAction::Resume(state, disk) => app.finish(kind, disk, &state),
-                _ => continue,
-            };
-            if let Err(error) = result {
-                self.failed = true;
-                eprintln!("Failed to start {name}: {error:#}");
-            }
-        }
-        ensure!(
-            !self.failed,
-            "One or more operations failed. Successful changes remain in effect."
-        );
         Ok(())
     }
 }
 
 impl App {
-    pub fn manage(&mut self, request: Request) -> Result<ManageOutcome> {
-        let start = Instant::now();
-        let _lock = if request.action == Action::Status {
-            self.status_lock()?
-        } else {
-            self.lock()?
-        };
-        let locked = Instant::now();
-        let config = self.load();
-        if let Ok(config) = &config {
-            self.level = config.level;
-            let loaded = Instant::now();
-            self.log_elapsed("lock", locked - start);
-            self.log_elapsed("configuration", loaded - locked);
+    pub fn auto_start(&mut self, registered: &Config) -> Result<()> {
+        let _lock = self.lock()?;
+        ensure!(
+            self.admin == (registered.kind == DiskKind::Tmpfs),
+            "Unexpected launchd identity"
+        );
+        self.level = registered.level;
+        let outcome = self.run_registered(registered);
+        if let Err(error) = &outcome {
+            self.log(Level::Error, format_args!("{error:#}"));
         }
-        // 停盘只依赖运行记录，即使配置损坏也要允许安全卸载。
-        if request.action == Action::Stop {
-            let boot = self.boot_session()?;
-            let plan = Plan::for_stop(self, request.target, &boot)?;
-            return self.run_plan(plan, &boot, request.yes);
-        }
-
-        let config = config?;
-        if request.action == Action::Auto {
-            let kind = request
-                .target
-                .context("No disk specified for automatic startup")?;
-            ensure!(
-                kind != DiskKind::Tmpfs || self.admin,
-                "Automatic startup of tmpfs requires the system service"
+        if let Err(error) = self.rotate_log(registered.kind) {
+            self.log(
+                Level::Warn,
+                format_args!("Cannot rotate the service log: {error:#}"),
             );
-            let disk = config.disk(kind);
-            if !disk.enabled || !disk.auto_start {
-                return Ok(ManageOutcome::Done);
-            }
         }
+        outcome.map_err(|_| crate::cli::Reported.into())
+    }
 
+    fn run_registered(&self, registered: &Config) -> Result<()> {
+        self.check_deployment()?;
+        let config = self.load()?;
+        // 旧 launchd 请求可能在配置提交前已排队。整个比对和创建必须使用同一把锁。
+        if !config.disk.auto_start || &config != registered {
+            return Ok(());
+        }
         let boot = self.boot_session()?;
+        let live = self.live(&boot)?;
+        let operation = self.plan_operation(Action::Start, Some(&config), live.as_ref())?;
+        self.timed("automatic startup", || operation.execute(self, &boot, true))
+    }
+
+    pub fn manage(&mut self, request: Request) -> Result<ManageOutcome> {
+        let started = Instant::now();
         if request.action == Action::Status {
-            self.status(request.target, &boot, &config)?;
+            let _lock = self.status_lock()?;
+            self.status(&self.load())?;
             return Ok(ManageOutcome::Done);
         }
-        let plan = self.timed("startup checks", || {
-            Plan::for_start(self, &request, &boot, &config)
-        })?;
-        self.run_plan(plan, &boot, request.yes)
-    }
 
-    fn run_plan(
-        &self,
-        plan: Plan<'_>,
-        boot: &str,
-        skip_confirmation: bool,
-    ) -> Result<ManageOutcome> {
-        if !self.admin && plan.steps.iter().any(|step| step.kind == DiskKind::Tmpfs) {
-            // 退出作用域释放锁，提权后的进程必须重新核对配置和挂载。
-            return Ok(ManageOutcome::NeedsAdmin);
-        }
-        if !skip_confirmation {
-            plan.confirm()?;
-        }
-        self.timed("execute plan", || plan.execute(self, boot))?;
-        Ok(ManageOutcome::Done)
-    }
+        let mut approved = None;
+        loop {
+            let lock = self.lock()?;
+            let locked = Instant::now();
+            // 停盘只依赖运行记录，允许在服务配置损坏或丢失时执行。
+            let config = if request.action == Action::Stop {
+                self.load().ok()
+            } else {
+                self.check_deployment()?;
+                Some(self.load()?)
+            };
+            if let Some(config) = &config {
+                self.level = config.level;
+            }
+            self.log_elapsed("lock", locked - started);
+            self.log_elapsed("configuration", locked.elapsed());
 
-    fn status(&self, target: Option<DiskKind>, boot: &str, config: &Config) -> Result<()> {
-        for kind in DiskKind::ALL {
-            let name = kind.name();
-            if target.is_some_and(|selected| selected != kind) {
+            let boot = self.boot_session()?;
+            let live = self.live(&boot)?;
+            if let Some((old_config, old_live)) = &approved {
+                ensure!(
+                    old_live == &live && (request.action == Action::Stop || old_config == &config),
+                    "{}",
+                    tr(
+                        "确认期间盘或配置发生变化。请重新执行命令。",
+                        "The disk or configuration changed during confirmation. Run the command again."
+                    )
+                );
+            }
+            let operation = self.plan_operation(request.action, config.as_ref(), live.as_ref())?;
+
+            let confirmation = if !request.yes && approved.is_none() {
+                operation.stopping()
+            } else {
+                None
+            };
+            if confirmation.is_some() {
+                ensure!(
+                    !request.non_interactive && ui::terminal(),
+                    "{}",
+                    tr(
+                        "此操作会清空盘内数据。请在终端确认，或显式传入 --yes。",
+                        "This operation erases disk data. Confirm in a terminal or explicitly pass --yes."
+                    )
+                );
+            }
+            if !self.admin && operation.kind() == Some(DiskKind::Tmpfs) {
+                // 提权后的进程在锁内重新检查，数据丢失确认只做一次。
+                return Ok(ManageOutcome::NeedsAdmin);
+            }
+            if let Some(state) = confirmation {
+                let path = state.target().to_owned();
+                drop(lock);
+                let warning = tr(
+                    "卸载将永久清空盘内数据",
+                    "Unmounting will erase all disk data",
+                );
+                ui::require_confirmation(&format!("{warning} ({path})"))?;
+                approved = Some((config, live));
                 continue;
             }
-            let state = self.current(kind, boot)?;
-            let disk = config.disk(kind);
-            let running = match &state {
-                None => "stopped".to_string(),
-                Some(current) => {
-                    if let Some(device) = current.interrupted_device() {
-                        println!(
-                            "APFS disk creation was interrupted on {device} ({} MiB). Run 'ramdisk stop apfs' to clean up, then try again.",
-                            current.mib
-                        );
-                        continue;
-                    }
-                    let pending = if current.needs_initialization() {
-                        " (initialization incomplete)"
-                    } else {
-                        ""
-                    };
-                    format!("running ({} MiB at {}){pending}", current.mib, current.path)
-                }
-            };
-            println!(
-                "{name}: {running} | Configuration: {}, {} MiB at {}",
-                if disk.enabled { "enabled" } else { "disabled" },
-                disk.mib,
-                disk.path
-            );
-            if state.is_none()
-                && disk.enabled
-                && let Err(error) = self
-                    .check_mount(kind, &disk.path)
-                    .and_then(|_| self.available(&disk.path))
-            {
-                eprintln!("Mount point unavailable for {name}: {error:#}");
-            }
+
+            self.timed("disk operation", || operation.execute(self, &boot, false))?;
+            return Ok(ManageOutcome::Done);
         }
-        Ok(())
     }
 
-    fn plan_disk<'a>(
+    fn plan_operation<'a>(
         &self,
-        kind: DiskKind,
-        request: &Request,
-        disk: &'a Disk,
-        state: Option<State>,
-    ) -> Result<DiskAction<'a>> {
-        let name = kind.name();
-        if let Some(current) = &state
-            && let Some(device) = current.interrupted_device()
-        {
-            bail!(
-                "APFS disk creation was interrupted on {device} ({} MiB). Run 'ramdisk stop apfs' to clean up, then try again.",
-                current.mib
-            );
+        action: Action,
+        config: Option<&'a Config>,
+        live: Option<&'a LiveDisk>,
+    ) -> Result<Operation<'a>> {
+        if action == Action::Stop {
+            return Ok(match live {
+                Some(LiveDisk { kind, state }) => Operation::Stop(*kind, state),
+                None => Operation::Keep(None),
+            });
         }
-        if request.action != Action::Restart {
-            ensure!(
-                disk.enabled || request.target.is_none(),
-                "{name} is disabled"
-            );
-            if let Some(current) = state {
-                if disk.enabled && current.needs_initialization() {
-                    return Ok(DiskAction::Resume(current, disk));
-                }
-                self.log(
-                    Level::Info,
-                    format_args!(
-                        "{name} is already running at {}. Run 'ramdisk restart {name}' to apply configuration changes.",
-                        current.path
-                    ),
+        let config = config.context("Missing disk configuration")?;
+        let current = if let Some(LiveDisk { kind, state }) = live {
+            if let Some(device) = state.interrupted_device() {
+                bail!(
+                    "{} {device}",
+                    tr(
+                        "APFS 创建中断。请运行 ramdisk stop 安全清理设备",
+                        "APFS creation was interrupted. Run 'ramdisk stop' to safely clean up"
+                    )
                 );
-                return Ok(DiskAction::Keep);
             }
+            ensure!(
+                *kind == config.kind,
+                "{}",
+                tr(
+                    "运行盘和配置使用不同后端。请先运行 ramdisk stop，再检查配置。",
+                    "The running disk and configuration use different backends. Run 'ramdisk stop' and verify the configuration."
+                )
+            );
+            if action != Action::Restart {
+                return Ok(if state.needs_initialization() {
+                    Operation::Resume(*kind, state)
+                } else {
+                    Operation::Keep(Some(state))
+                });
+            }
+            Some(state)
+        } else {
+            None
+        };
+
+        let path = &config.disk.path;
+        if current.is_none_or(|state| &state.path != path) {
+            self.check_mount(config.kind, path)?;
+            if let Some(state) = current {
+                state.check_new_mount_path(path)?;
+            }
+            self.available(path)?;
         }
-        if !disk.enabled {
-            return Ok(state.map_or(DiskAction::Keep, DiskAction::Stop));
-        }
-        if state
-            .as_ref()
-            .is_none_or(|current| current.path != disk.path)
-        {
-            self.check_mount(kind, &disk.path)?;
-            self.available(&disk.path)?;
-        }
-        Ok(match state {
-            Some(current) => DiskAction::Restart(current, disk),
-            None => DiskAction::Start(disk),
-        })
+        Ok(Operation::Create(config, current))
     }
 }

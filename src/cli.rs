@@ -1,24 +1,29 @@
-use crate::system::{self, App, VERSION, atomic, elevate, protected_file, uid};
 use crate::{
-    disk::DiskKind,
-    manager::{Action, ManageOutcome, Request},
+    args::{self, Command},
+    config::Config,
+    disk::{self, DiskKind},
+    i18n::tr,
+    init,
+    manager::{Action, ManageOutcome},
+    system::{self, App, VERSION, atomic, elevate, exists, protected_file, uid},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    env, fs,
+    env,
     io::{self, Read},
+    os::unix::process::CommandExt,
+    path::Path,
+    process,
 };
 
-const HELP: &str = "Usage:
-  ramdisk setup                         Install or update the system services
-  ramdisk config [--reset]              Edit the configuration or restore defaults
-  ramdisk validate                      Validate the configuration
-  ramdisk status [tmpfs|apfs]           Show disk status
-  ramdisk start [tmpfs|apfs]            Start enabled disks
-  ramdisk stop [tmpfs|apfs] [--yes]     Stop disks and erase all their data
-  ramdisk restart [tmpfs|apfs] [--yes]  Recreate disks and erase all their data
-  ramdisk uninstall [--purge]           Remove services and optionally erase settings
-  ramdisk --version                     Show the version";
+#[derive(Debug)]
+pub struct Reported;
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Service operation failed")
+    }
+}
+impl std::error::Error for Reported {}
 
 fn stdin_bytes() -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -27,57 +32,18 @@ fn stdin_bytes() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-impl Request {
-    pub fn parse(args: &[&str]) -> Result<Self> {
-        let Some((&command, options)) = args.split_first() else {
-            bail!(HELP)
-        };
-        let action = match command {
-            "start" => Action::Start,
-            "stop" => Action::Stop,
-            "restart" => Action::Restart,
-            "status" => Action::Status,
-            "_auto" => Action::Auto,
-            _ => bail!("Invalid command or arguments.\n\n{HELP}"),
-        };
-        let mut target = None;
-        let mut yes = false;
-        for arg in options {
-            if *arg == "--yes" && !yes && matches!(action, Action::Stop | Action::Restart) {
-                yes = true;
-            } else if let Some(kind) = DiskKind::ALL.into_iter().find(|kind| kind.name() == *arg)
-                && target.is_none()
-            {
-                target = Some(kind);
-            } else {
-                bail!("Invalid argument {arg:?} for 'ramdisk {command}'.\n\n{HELP}");
-            }
-        }
-        ensure!(
-            action != Action::Auto || target.is_some(),
-            "No disk specified for automatic startup.\n\n{HELP}"
-        );
-        Ok(Self {
-            action,
-            target,
-            yes,
-        })
-    }
+fn automatic(args: &[&str]) -> Result<()> {
+    // launchd 参数只描述当前注册的任务，执行前仍读取磁盘上的唯一配置。
+    let mut app = App::installed()?;
+    let config: Config = app.parse_arguments(args, true)?;
+    app.auto_start(&config)
 }
 
 pub fn run(args: &[&str]) -> Result<()> {
-    let request = match args {
-        [] | ["--help" | "-h" | "help"] => {
-            println!("{HELP}");
-            return Ok(());
-        }
-        ["--version" | "-V"] => {
-            println!("ramdisk {VERSION}");
-            return Ok(());
-        }
+    match args {
         ["_prepare", base, flag @ ("dirs" | "marker")] if uid() != 0 => {
             let paths = stdin_bytes()?;
-            // 此子进程只执行本次准备工作。保留组和其他用户的掩码，确保新目录为 0700。
+            // 掩码变更只影响这个降权的准备子进程。
             unsafe {
                 let mask = libc::umask(0o077);
                 libc::umask(mask & 0o077);
@@ -87,8 +53,17 @@ pub fn run(args: &[&str]) -> Result<()> {
             }
             return Ok(());
         }
+        ["_mount-point", "create", path] if uid() != 0 => {
+            if let Some(id) = disk::tmpfs_mount_point(path, None)? {
+                println!("{id}")
+            }
+            return Ok(());
+        }
+        ["_mount-point", "clean", path, id] if uid() != 0 => {
+            disk::tmpfs_mount_point(path, Some(id))?;
+            return Ok(());
+        }
         ["_write", path] if uid() != 0 => {
-            // 保持原有降权协议，只有固定的 APFS 运行记录可以使用写屏障。
             let data = stdin_bytes()?;
             return if *path == DiskKind::Apfs.state_file(system::BASE) {
                 system::atomic_state(path, &data)
@@ -96,75 +71,106 @@ pub fn run(args: &[&str]) -> Result<()> {
                 atomic(path, &data, 0o644)
             };
         }
-        ["setup"] if uid() != 0 => {
-            return elevate(
-                env::current_exe()?
-                    .canonicalize()?
-                    .to_str()
-                    .context("Invalid executable path")?,
-                args,
-                None,
-            );
-        }
-        ["setup"] => return App::for_setup()?.install(),
-        ["config"]
-        | ["config", "--reset"]
-        | ["validate"]
-        | ["uninstall"]
-        | ["uninstall", "--purge"]
-        | ["_save", _] => None,
-        _ => Some(Request::parse(args)?),
-    };
-    let start = std::time::Instant::now();
+        ["_commit"] if uid() == 0 => return init::commit(&stdin_bytes()?),
+        ["_auto", ..] if args.len() > 1 => return automatic(args),
+        _ => {}
+    }
+    let command = args::parse(args)?;
+    match command {
+        Command::Done => return Ok(()),
+        Command::Init(options) => return init::run(&options),
+        _ => {}
+    }
+    if let Command::Uninstall {
+        yes: false,
+        non_interactive,
+    } = command
+        && (non_interactive || !crate::ui::terminal())
+    {
+        return Err(args::UsageError::new(tr(
+            "无交互终端或脚本卸载需要 --yes。",
+            "Uninstall without interaction requires --yes.",
+        ))
+        .into());
+    }
     let mut app = App::installed()?;
-    let lookup = start.elapsed();
+    app.reject_legacy()?;
     let binary = app.binary();
-    let uninstall = args[0] == "uninstall";
-    if !uninstall || system::exists(&binary)? {
-        protected_file(&binary)?;
-        if fs::read_to_string(format!("{}/version", app.base))
-            .ok()
-            .as_deref()
-            != Some(VERSION)
+    let current = env::current_exe()?.canonicalize()?;
+    let present = exists(&binary)?;
+    let verified = if present {
+        protected_file(&binary)
+    } else {
+        Err(anyhow::anyhow!(tr(
+            "系统副本缺失，请运行 ramdisk init",
+            "System copy missing. Run ramdisk init."
+        )))
+    };
+    if let Err(error) = verified {
+        if let Command::Manage(request) = &command
+            && request.action == Action::Status
+        {
+            let _lock = app.status_lock()?;
+            eprintln!("{error:#}");
+            app.status(&app.load())?;
+            return Err(Reported.into());
+        }
+        if present || !matches!(command, Command::Uninstall { .. }) {
+            return Err(error);
+        }
+    } else {
+        if current != Path::new(&binary) {
+            // 由已安装副本自己核实版本，避免一次额外的 --version 进程。
+            let error = process::Command::new(&binary)
+                .args(args)
+                .env("RAMDISK_CALLER_VERSION", VERSION)
+                .exec();
+            return Err(error.into());
+        }
+        if let Ok(version) = env::var("RAMDISK_CALLER_VERSION")
+            && version != VERSION
         {
             eprintln!(
-                "The installed version differs from the CLI version. Run 'ramdisk setup' to update it."
+                "{} {version} / {} {VERSION}",
+                tr("命令版本", "CLI"),
+                tr("已安装版本", "Installed")
+            );
+            let message = tr(
+                "请使用新版命令运行 ramdisk init 完成升级",
+                "Run ramdisk init with the newer CLI to update.",
             );
             ensure!(
-                matches!(args[0], "status" | "stop" | "uninstall" | "validate"),
-                "Update the installed version first"
+                matches!(args.first(), Some(&"status" | &"stop" | &"uninstall")),
+                message
             );
+            eprintln!("{message}");
         }
     }
-    match args {
-        ["uninstall", ..] if !app.admin => {
-            let exe = if system::exists(&binary)? {
-                binary
-            } else {
-                env::current_exe()?
-                    .to_str()
-                    .context("Invalid executable path")?
-                    .into()
-            };
-            elevate(&exe, args, None)
-        }
-        ["uninstall", ..] => app.uninstall(args.len() == 2),
-        ["config", ..] => app.edit(args.len() == 2),
-        ["_save", hash] => app.save(hash, &stdin_bytes()?),
-        ["validate"] => {
-            app.validate(&app.raw()?)?;
-            println!("The configuration is valid.");
-            Ok(())
-        }
-        _ => {
-            let request = request.context("Missing disk command")?;
-            let outcome = app.manage(request);
-            app.log_elapsed("account and installation", lookup);
-            app.log_elapsed("management total", start.elapsed());
-            if outcome? == ManageOutcome::NeedsAdmin {
-                return elevate(&binary, args, None);
+
+    let non_interactive = match command {
+        Command::Uninstall {
+            yes,
+            non_interactive,
+        } => {
+            if app.admin {
+                return init::uninstall(&app, yes, non_interactive);
             }
-            Ok(())
+            non_interactive
         }
-    }
+        Command::Manage(request) => {
+            let quiet = request.non_interactive;
+            if app.manage(request)? == ManageOutcome::Done {
+                return Ok(());
+            }
+            quiet
+        }
+        _ => bail!("Invalid dispatch"),
+    };
+    ensure!(!app.admin, "Could not complete privileged operation");
+    elevate(
+        current.to_str().context("Invalid executable path")?,
+        args,
+        None,
+        non_interactive,
+    )
 }

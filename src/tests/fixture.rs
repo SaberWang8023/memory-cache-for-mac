@@ -1,6 +1,7 @@
 use crate::{
-    config::Level,
-    manager::{ManageOutcome, Request},
+    config::{Config, Level},
+    disk::DiskKind,
+    manager::ManageOutcome,
     system::{self, App, atomic, uid},
 };
 use anyhow::{Result, bail, ensure};
@@ -8,45 +9,55 @@ use std::{cell::RefCell, collections::HashSet, fs, rc::Rc};
 use tempfile::TempDir;
 
 #[derive(PartialEq)]
-pub(super) enum MountFailure {
+pub(crate) enum UnmountPoint {
+    Replace,
+    Populate,
+    File,
+}
+
+#[derive(PartialEq)]
+pub(crate) enum MountFailure {
     BeforeMount,
     AfterMount,
 }
 
 #[derive(PartialEq)]
-pub(super) enum Logout {
+pub(crate) enum Logout {
     DuringBootout,
     AfterBootout,
     DuringBootstrap,
 }
 
 #[derive(Default)]
-pub(super) struct Mac {
-    pub(super) tmp: String,
-    pub(super) apfs: String,
-    pub(super) images: usize,
-    pub(super) diskutil_info_calls: usize,
-    pub(super) attached: bool,
+pub(crate) struct Mac {
+    pub(crate) tmp: String,
+    pub(crate) unmount: Option<UnmountPoint>,
+    pub(crate) disabled: bool,
+    pub(crate) apfs: String,
+    pub(crate) images: usize,
+    pub(crate) diskutil_info_calls: usize,
+    pub(crate) attached: bool,
     uri: String,
-    pub(super) info_failures: usize,
-    pub(super) fail_mount_query: bool,
-    pub(super) mount_failure: Option<MountFailure>,
-    pub(super) creates: usize,
-    pub(super) tmp_busy: bool,
-    pub(super) apfs_busy: bool,
-    pub(super) foreign: bool,
-    pub(super) changed: bool,
-    pub(super) wrong_store: bool,
-    pub(super) bad_format: bool,
-    pub(super) no_downloads: bool,
-    pub(super) batches: usize,
-    pub(super) fail_gui: bool,
-    pub(super) fail_gui_query: bool,
-    pub(super) offline: bool,
-    pub(super) logout: Option<Logout>,
-    pub(super) boot: u32,
-    pub(super) mem: u64,
-    pub(super) loaded: HashSet<String>,
+    pub(crate) info_failures: usize,
+    pub(crate) fail_mount_query: bool,
+    pub(crate) mount_failure: Option<MountFailure>,
+    pub(crate) creates: usize,
+    pub(crate) tmp_busy: bool,
+    pub(crate) apfs_busy: bool,
+    pub(crate) foreign: bool,
+    pub(crate) changed: bool,
+    pub(crate) wrong_store: bool,
+    pub(crate) bad_format: bool,
+    pub(crate) no_downloads: bool,
+    pub(crate) batches: usize,
+    pub(crate) fail_gui: bool,
+    pub(crate) fail_gui_query: bool,
+    pub(crate) offline: bool,
+    pub(crate) logout: Option<Logout>,
+    pub(crate) boot: u32,
+    pub(crate) version: Option<String>,
+    pub(crate) mem: u64,
+    pub(crate) loaded: HashSet<String>,
 }
 
 impl Mac {
@@ -59,9 +70,28 @@ impl Mac {
     ) -> Result<Vec<u8>> {
         let as_owner = run_as == system::RunAs::InstallationOwner;
         let mut out = String::new();
+        let (cmd, args) = match args {
+            ["_mount-point", tail @ ..] if cmd.ends_with("/ramdisk") => ("_mount-point", tail),
+            _ => (cmd, args),
+        };
         match (cmd, args) {
+            (binary, ["--version"]) if binary.starts_with(root) && binary.ends_with("/ramdisk") => {
+                out = format!(
+                    "ramdisk {}",
+                    self.version.as_deref().unwrap_or(system::VERSION)
+                );
+            }
             ("hw.memsize", []) => out = (self.mem << 30).to_string(),
             ("kern.bootsessionuuid", []) => out = self.boot.to_string(),
+            ("_mount-point", ["create", path]) => {
+                assert!(as_owner && path.starts_with(root));
+                out = crate::disk::tmpfs_mount_point(path, None)?.unwrap_or_default();
+            }
+            ("_mount-point", ["clean", path, id]) => {
+                assert!(as_owner && path.starts_with(root));
+                crate::disk::tmpfs_mount_point(path, Some(id))?;
+            }
+            ("/usr/bin/mdutil", ["-s", _]) => out = "Indexing disabled.".into(),
             ("_prepare", [path, flag, paths]) => {
                 assert!(as_owner && path.starts_with(root));
                 self.batches += 1;
@@ -110,7 +140,26 @@ impl Mac {
                 assert!(!as_owner && path.starts_with(root));
                 assert_eq!(*path, self.tmp);
                 ensure!(!self.tmp_busy, "模拟磁盘忙");
-                fs::remove_dir_all(path)?;
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        fs::remove_dir_all(entry.path())?
+                    } else {
+                        fs::remove_file(entry.path())?
+                    }
+                }
+                match self.unmount.take() {
+                    Some(UnmountPoint::Replace) => {
+                        fs::rename(path, format!("{path}.old"))?;
+                        fs::create_dir(path)?;
+                    }
+                    Some(UnmountPoint::Populate) => fs::write(format!("{path}/data"), b"keep")?,
+                    Some(UnmountPoint::File) => {
+                        fs::remove_dir(path)?;
+                        fs::write(path, b"keep")?;
+                    }
+                    None => {}
+                }
                 self.tmp.clear();
             }
             ("/usr/bin/hdiutil", ["attach", "-nomount", uri]) => {
@@ -169,6 +218,13 @@ impl Mac {
                 self.attached = false;
             }
             ("/usr/bin/mdutil", ["-i", "off", _]) => bail!("模拟索引不可用"),
+            ("/bin/launchctl", ["print-disabled", _]) => {
+                out = if self.disabled {
+                    "disabled services = {\n\t\"com.saberwang8023.ramdisk\" => disabled\n}\n".into()
+                } else {
+                    "disabled services = {\n}\n".into()
+                };
+            }
             ("/bin/launchctl", ["print", key]) => {
                 ensure!(
                     !self.fail_gui_query || !key.starts_with("gui/"),
@@ -180,6 +236,14 @@ impl Mac {
                 if !self.loaded.contains(*key) {
                     return Err(system::CommandExit(113).into());
                 }
+                let parent = if key.starts_with("gui/") {
+                    "Users/test/Library/LaunchAgents"
+                } else {
+                    "Library/LaunchDaemons"
+                };
+                out = format!(
+                    "path = {root}/{parent}/com.saberwang8023.ramdisk.plist\nprogram = {root}/Library/Application Support/Ramdisk/ramdisk\n"
+                );
             }
             ("/bin/launchctl", ["bootout", key]) => {
                 ensure!(self.loaded.remove(*key), "服务未加载");
@@ -207,11 +271,13 @@ impl Mac {
                 let dict = xml.as_dictionary().unwrap();
                 let args = dict["ProgramArguments"].as_array().unwrap();
                 assert_eq!(args[1].as_string(), Some("_auto"));
-                assert_eq!(
-                    args[2].as_string(),
-                    Some(if *domain == "system" { "tmpfs" } else { "apfs" })
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0].as_string() == Some("--type")
+                            && pair[1].as_string()
+                                == Some(if *domain == "system" { "tmpfs" } else { "apfs" }))
                 );
-                assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
+                assert!(dict["RunAtLoad"].as_boolean().is_some());
                 if *domain != "system" && self.fail_gui {
                     self.fail_gui = false;
                     bail!("模拟注册失败");
@@ -225,14 +291,14 @@ impl Mac {
     }
 }
 
-pub(super) struct Fixture {
-    pub(super) dir: TempDir,
-    pub(super) app: App,
-    pub(super) mac: Rc<RefCell<Mac>>,
+pub(crate) struct Fixture {
+    pub(crate) dir: TempDir,
+    pub(crate) app: App,
+    pub(crate) mac: Rc<RefCell<Mac>>,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir
             .path()
@@ -273,7 +339,7 @@ impl Fixture {
         Self { app, dir, mac }
     }
 
-    pub(super) fn ready() -> Self {
+    pub(crate) fn ready() -> Self {
         let fixture = Self::new();
         fs::create_dir_all(format!("{}/user", fixture.app.base)).unwrap();
         atomic(
@@ -282,17 +348,41 @@ impl Fixture {
             0o644,
         )
         .unwrap();
-        fixture.set("");
+        fixture.set(&fixture.app.defaults(DiskKind::Tmpfs).unwrap());
         fixture
     }
 
-    pub(super) fn set(&self, text: &str) {
-        atomic(&self.app.config_path(), text.as_bytes(), 0o644).unwrap();
+    pub(crate) fn set(&self, config: &Config) {
+        for kind in DiskKind::ALL {
+            let path = self.app.service_path(kind);
+            if kind != config.kind && fs::exists(&path).unwrap() {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let path = self.app.service_path(config.kind);
+        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        atomic(&path, &self.app.service_xml(config).unwrap(), 0o644).unwrap();
+        let domain = if config.kind == DiskKind::Tmpfs {
+            "system".to_owned()
+        } else {
+            format!("gui/{}", self.app.uid)
+        };
+        self.mac.borrow_mut().loaded =
+            HashSet::from([format!("{domain}/com.saberwang8023.ramdisk")]);
     }
 
-    pub(super) fn run(&mut self, args: &str) -> Result<ManageOutcome> {
-        self.app.manage(Request::parse(
-            &args.split_whitespace().collect::<Vec<_>>(),
-        )?)
+    pub(crate) fn run(&mut self, args: &str) -> Result<ManageOutcome> {
+        let args = args.split_whitespace().collect::<Vec<_>>();
+        if let ["_auto", kind] = args.as_slice() {
+            let config = self.app.load()?;
+            if config.kind.name() == *kind {
+                self.app.auto_start(&config)?;
+            }
+            return Ok(ManageOutcome::Done);
+        }
+        let crate::args::Command::Manage(request) = crate::args::parse(&args)? else {
+            bail!("需要管理命令")
+        };
+        self.app.manage(request)
     }
 }

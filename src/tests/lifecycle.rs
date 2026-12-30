@@ -1,4 +1,4 @@
-use super::fixture::{Fixture, MountFailure};
+use super::fixture::{Fixture, MountFailure, UnmountPoint};
 use crate::{
     disk::DiskKind::{Apfs, Tmpfs},
     manager::ManageOutcome,
@@ -10,26 +10,36 @@ use std::{fs, os::unix::fs::symlink};
 #[test]
 fn start_is_idempotent_and_stop_survives_bad_config() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("[tmpfs]\nauto_start=false\ndirectories=['中文 名称/子目录','$(echo BAD)']");
+    let mut config = fixture.app.load()?;
+    config.disk.auto_start = false;
+    config.disk.directories = vec!["中文 名称/子目录".into(), "$(echo BAD)".into()];
+    fixture.set(&config);
     fixture.run("_auto tmpfs")?;
     assert!(fixture.mac.borrow().tmp.is_empty());
+
     fixture.app.admin = false;
-    assert_eq!(fixture.run("start")?, ManageOutcome::NeedsAdmin);
+    assert_eq!(
+        fixture.run("start --non-interactive")?,
+        ManageOutcome::NeedsAdmin
+    );
     fixture.app.admin = true;
     fixture.run("start")?;
     fixture.run("start")?;
     assert_eq!(fixture.mac.borrow().creates, 1);
     for dir in ["中文 名称/子目录", "$(echo BAD)", ".metadata_never_index"] {
-        assert!(exists(&format!("{}/{dir}", fixture.mac.borrow().tmp))?);
+        assert!(exists(&format!("{}/{dir}", config.disk.path))?);
     }
-    assert!(fixture.app.uninstall(true).is_err());
-    fixture.set("bad");
+
+    let service = fixture.app.service_path(Tmpfs);
+    fs::write(&service, "无效配置")?;
+    assert!(fixture.run("status").is_err());
     assert!(fixture.run("restart --yes").is_err());
     fixture.mac.borrow_mut().tmp_busy = true;
     assert!(fixture.run("stop --yes").is_err());
     assert!(exists(&fixture.app.state_path(Tmpfs))?);
     fixture.mac.borrow_mut().tmp_busy = false;
-    fixture.run("stop --yes")?;
+    fixture.run("stop --non-interactive --yes")?;
+    assert_eq!(fs::read_to_string(service)?, "无效配置");
     assert!(fixture.mac.borrow().tmp.is_empty());
     Ok(())
 }
@@ -39,57 +49,104 @@ fn foreign_mount_and_changed_identity_are_never_removed() -> Result<()> {
     let mut fixture = Fixture::ready();
     fixture.run("start")?;
     fixture.mac.borrow_mut().boot += 1;
-    fixture.run("stop --yes")?;
+    assert!(fixture.run("stop --yes").is_err());
     assert!(fixture.run("start").is_err());
     fixture.mac.borrow_mut().boot -= 1;
-    let state = fixture.app.state_path(Tmpfs);
-    let content = fs::read_to_string(&state)?;
-    fs::write(&state, content.replace("id = \"", "id = \"bad"))?;
+
+    let path = fixture.app.state_path(Tmpfs);
+    let mut record = plist::Value::from_file(&path)?;
+    record
+        .as_dictionary_mut()
+        .unwrap()
+        .insert("id".into(), "不同的挂载指纹".into());
+    plist::to_file_binary(&path, &record)?;
     assert!(fixture.run("stop --yes").is_err());
     assert!(!fixture.mac.borrow().tmp.is_empty());
     Ok(())
 }
 
 #[test]
-fn restart_protects_existing_data() -> Result<()> {
+fn restart_validates_target_before_destroying_existing_data() -> Result<()> {
     let mut fixture = Fixture::ready();
     fixture.run("start")?;
+    let active = fixture.mac.borrow().tmp.clone();
+    let preserved = format!("{active}/数据");
+    fs::write(&preserved, "保留")?;
+
+    let mut config = fixture.app.load()?;
     let busy = format!("{}/busy", fixture.app.home);
     fs::create_dir(&busy)?;
     fs::write(format!("{busy}/keep"), "保留")?;
-    fixture.set("tmpfs.mount_point='~/busy'");
-    assert!(fixture.run("restart --yes").is_err());
-    symlink(&busy, format!("{}/link", fixture.app.home))?;
-    fixture.set("tmpfs.mount_point='~/link/sub'");
-    assert!(fixture.run("restart --yes").is_err());
+    let linked = format!("{}/link", fixture.app.home);
+    symlink(&busy, &linked)?;
+    for path in [busy, format!("{linked}/sub"), format!("{active}/nested")] {
+        config.disk.path = path;
+        fixture.set(&config);
+        assert!(fixture.run("restart --yes").is_err());
+        assert_eq!(fs::read_to_string(&preserved)?, "保留");
+    }
+    let case_alias = active.to_lowercase();
+    if case_alias != active && exists(&case_alias)? {
+        config.disk.path = format!("{case_alias}/nested");
+        fixture.set(&config);
+        assert!(fixture.run("restart --yes").is_err());
+        assert_eq!(fs::read_to_string(&preserved)?, "保留");
+    }
     assert_eq!(fixture.mac.borrow().creates, 1);
-    assert!(!fixture.mac.borrow().tmp.is_empty());
     Ok(())
 }
 
 #[test]
-fn retry_partial_initialization() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.mac.borrow_mut().no_downloads = true;
-    fixture.set("apfs.enabled=true");
-    assert!(fixture.run("start").is_err());
-    let file = format!("{}/keep", fixture.mac.borrow().tmp);
-    fs::write(&file, "保留")?;
-    fixture.mac.borrow_mut().no_downloads = false;
-    fixture.run("start")?;
-    assert_eq!(fs::read_to_string(file)?, "保留");
-    assert_eq!(
-        (fixture.mac.borrow().creates, fixture.mac.borrow().images),
-        (1, 1)
-    );
+fn initialization_retries_the_snapshot_and_restart_uses_saved_settings() -> Result<()> {
     for kind in [Tmpfs, Apfs] {
-        assert!(
-            !fixture
-                .app
-                .current(kind, "0")?
-                .unwrap()
-                .needs_initialization()
+        let mut fixture = Fixture::ready();
+        let mut config = fixture.app.defaults(kind)?;
+        config.disk.directories = vec!["Downloads".into(), "旧目录/Cache".into()];
+        let old = config.disk.path.clone();
+        fixture.set(&config);
+
+        fixture.mac.borrow_mut().no_downloads = true;
+        assert!(fixture.run("start").is_err());
+        assert!(fixture.run("status").is_err());
+        let keep = format!("{old}/keep");
+        fs::write(&keep, "保留")?;
+        let initial = fixture.app.current(kind, "0")?.unwrap();
+        assert!(initial.needs_initialization());
+
+        config.disk.size = "1G".into();
+        config.disk.path = format!("{old}-next");
+        config.disk.directories = vec!["新目录".into()];
+        config.disk.exclude_from_spotlight = false;
+        fixture.set(&config);
+        fixture.mac.borrow_mut().no_downloads = false;
+
+        fixture.run("start")?;
+        assert_eq!(fs::read_to_string(&keep)?, "保留");
+        for entry in ["Downloads", "旧目录/Cache", ".metadata_never_index"] {
+            assert!(exists(&format!("{old}/{entry}"))?);
+        }
+        assert!(!exists(&format!("{old}/新目录"))?);
+        let completed = fixture.app.current(kind, "0")?.unwrap();
+        assert!(!completed.needs_initialization());
+        assert!(completed.exclude_from_spotlight);
+        assert_eq!(completed.mib, initial.mib);
+        let record = plist::Value::from_file(fixture.app.state_path(kind))?;
+        let fields = record.as_dictionary().unwrap();
+        assert_eq!(fields["kind"].as_string(), Some(kind.name()));
+        assert_eq!(fields["schema_version"].as_unsigned_integer(), Some(1));
+        assert!(!fields.contains_key("directories"));
+        fixture.run("status")?;
+
+        assert!(fixture.run("restart --non-interactive").is_err());
+        assert_eq!(fs::read_to_string(keep)?, "保留");
+        fixture.run("restart --non-interactive --yes")?;
+        let started = fixture.app.current(kind, "0")?.unwrap();
+        assert_eq!(
+            (started.path.as_str(), started.mib),
+            (config.disk.path.as_str(), 1024)
         );
+        assert!(exists(&format!("{}/新目录", started.path))?);
+        assert!(!exists(&format!("{}/.metadata_never_index", started.path))?);
     }
     Ok(())
 }
@@ -99,19 +156,17 @@ fn apfs_stop_queries_diskutil_once_per_check_on_fallback() -> Result<()> {
     for admin in [false, true] {
         let mut fixture = Fixture::ready();
         fixture.app.admin = admin;
-        fixture.set("tmpfs.enabled=false\napfs.enabled=true");
-        fixture.run("start apfs")?;
+        fixture.set(&fixture.app.defaults(Apfs)?);
+        fixture.run("start")?;
 
-        // 模拟计划生成后卷被替换，停盘前必须重新核对身份。
-        let planned = fixture.app.current(Apfs, "0")?.unwrap();
+        let confirmed = fixture.app.current(Apfs, "0")?.unwrap();
         fixture.mac.borrow_mut().changed = true;
-        assert!(fixture.app.stop(Apfs, &planned).is_err());
+        assert!(fixture.app.stop(Apfs, &confirmed).is_err());
         assert!(fixture.mac.borrow().attached);
 
         fixture.mac.borrow_mut().changed = false;
         fixture.mac.borrow_mut().diskutil_info_calls = 0;
-        fixture.run("stop apfs --yes")?;
-        // 原生查询不可用时，生成计划和实际停盘各查询一次。
+        fixture.run("stop --yes")?;
         assert_eq!(fixture.mac.borrow().diskutil_info_calls, 2);
         assert!(!fixture.mac.borrow().attached);
     }
@@ -122,10 +177,15 @@ fn apfs_stop_queries_diskutil_once_per_check_on_fallback() -> Result<()> {
 fn apfs_safety_and_no_elevation() -> Result<()> {
     let mut fixture = Fixture::ready();
     fixture.app.admin = false;
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true");
+    let mut config = fixture.app.defaults(Apfs)?;
+    fixture.set(&config);
+    fixture.run("_auto tmpfs")?;
+    assert_eq!(fixture.mac.borrow().images, 0);
+
     assert_eq!(fixture.run("_auto apfs")?, ManageOutcome::Done);
     fixture.mac.borrow_mut().foreign = true;
-    assert!(fixture.run("stop apfs --yes").is_err());
+    assert!(fixture.run("status").is_err());
+    assert!(fixture.run("stop --yes").is_err());
     fixture.mac.borrow_mut().foreign = false;
     fixture.mac.borrow_mut().changed = true;
     assert!(fixture.run("stop --yes").is_err());
@@ -133,36 +193,23 @@ fn apfs_safety_and_no_elevation() -> Result<()> {
     fixture.mac.borrow_mut().wrong_store = true;
     assert!(fixture.run("stop --yes").is_err());
     fixture.mac.borrow_mut().wrong_store = false;
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true\napfs.volume_name='我的 缓存'");
-    assert_eq!(fixture.run("restart apfs --yes")?, ManageOutcome::Done);
-    assert!(fixture.mac.borrow().apfs.ends_with("我的 缓存"));
-    fixture.set("tmpfs.enabled=false");
-    fixture.run("restart --yes")?;
-    assert!(!fixture.mac.borrow().attached);
-    Ok(())
-}
 
-#[test]
-fn partial_failure_and_actual_capacity() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.mac.borrow_mut().bad_format = true;
-    fixture.set("apfs.enabled=true\napfs.size='6G'");
-    assert!(fixture.run("start").is_err());
+    config.disk.path = format!("{}/我的 缓存", fixture.app.volumes);
+    fixture.set(&config);
+    assert_eq!(
+        fixture.run("restart --non-interactive --yes")?,
+        ManageOutcome::Done
+    );
+    assert_eq!(fixture.mac.borrow().apfs, config.disk.path);
+    fixture.run("stop --yes")?;
     assert!(!fixture.mac.borrow().attached);
-    assert!(!fixture.mac.borrow().tmp.is_empty());
-    fixture.mac.borrow_mut().bad_format = false;
-    fixture.run("start")?;
-    fixture.set("tmpfs.size='4G'");
-    assert!(fixture.run("restart tmpfs --yes").is_err());
-    assert_eq!(fixture.mac.borrow().creates, 1);
-    assert!(fixture.mac.borrow().attached);
     Ok(())
 }
 
 #[test]
 fn malformed_or_linked_user_records_block_detach() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true");
+    fixture.set(&fixture.app.defaults(Apfs)?);
     fixture.run("start")?;
     let path = fixture.app.state_path(Apfs);
     let copy = format!("{path}.extra");
@@ -179,100 +226,61 @@ fn malformed_or_linked_user_records_block_detach() -> Result<()> {
 }
 
 #[test]
-fn pending_disk_rejects_size_change_without_data_loss() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.mac.borrow_mut().no_downloads = true;
-    assert!(fixture.run("start").is_err());
-    fixture.set("tmpfs.size='1G'");
-    fixture.mac.borrow_mut().no_downloads = false;
-    assert!(fixture.run("start").is_err());
-    assert_eq!(fixture.mac.borrow().creates, 1);
-    assert!(
-        fixture
-            .app
-            .current(Tmpfs, "0")?
-            .unwrap()
-            .needs_initialization()
-    );
-    Ok(())
-}
-
-#[test]
 fn apfs_checks_minimum_before_stopping_live_volume() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true\napfs.size='9M'");
-    fixture.run("start apfs")?;
-    let keep = format!("{}/keep", fixture.mac.borrow().apfs);
+    let mut config = fixture.app.defaults(Apfs)?;
+    config.disk.size = "9M".into();
+    fixture.set(&config);
+    fixture.run("start")?;
+    let keep = format!("{}/keep", config.disk.path);
     fs::write(&keep, "保留")?;
     for size in ["1M", "8m"] {
-        fixture.set(&format!(
-            "tmpfs.enabled=false\napfs.enabled=true\napfs.size='{size}'"
-        ));
-        assert!(fixture.app.validate(&fixture.app.raw()?).is_err());
-        assert!(fixture.run("restart apfs --yes").is_err());
+        config.disk.size = size.into();
+        fixture.set(&config);
+        assert!(fixture.run("restart --yes").is_err());
         assert_eq!(fs::read_to_string(&keep)?, "保留");
     }
     assert_eq!(fixture.mac.borrow().images, 1);
-    fixture.run("stop apfs --yes")?;
-    Ok(())
-}
-
-#[test]
-fn apfs_start_checks_only_selected_mount_path() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true");
-    fixture.app.validate(&fixture.app.raw()?)?;
-    symlink(&fixture.app.home, format!("{}/tmpfs", fixture.app.home))?;
-    assert!(fixture.app.validate(&fixture.app.raw()?).is_err());
-    assert!(fixture.run("start tmpfs").is_err());
-    fixture.app.admin = false;
-    for action in ["start apfs", "_auto apfs", "restart apfs --yes"] {
-        assert_eq!(fixture.run(action)?, ManageOutcome::Done);
-        assert!(fixture.mac.borrow().attached);
-        fixture.run("stop apfs --yes")?;
-    }
-    assert_eq!(fixture.mac.borrow().creates, 0);
+    fixture.run("stop --yes")?;
     Ok(())
 }
 
 #[test]
 fn apfs_rechecks_image_before_rolling_back_attach() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true");
+    fixture.set(&fixture.app.defaults(Apfs)?);
     fixture.mac.borrow_mut().info_failures = 1;
-    assert!(fixture.run("start apfs").is_err());
+    assert!(fixture.run("start").is_err());
     assert!(!fixture.mac.borrow().attached);
     assert!(!exists(&fixture.app.state_path(Apfs))?);
-    fixture.run("start apfs")?;
+    fixture.run("start")?;
     assert!(fixture.mac.borrow().attached);
     Ok(())
 }
 
 #[test]
-fn interrupted_attach_remains_accounted_for_until_safe_cleanup() -> Result<()> {
+fn interrupted_attach_blocks_new_disks_until_safe_cleanup() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true\napfs.size='6G'");
+    fixture.set(&fixture.app.defaults(Apfs)?);
     fixture.mac.borrow_mut().info_failures = 2;
-    assert!(fixture.run("start apfs").is_err());
+    assert!(fixture.run("start").is_err());
     assert!(fixture.mac.borrow().attached);
     assert!(exists(&fixture.app.state_path(Apfs))?);
-    fixture.run("status apfs")?;
-    assert!(fixture.run("start apfs").is_err());
-    assert!(fixture.run("restart apfs --yes").is_err());
-    assert!(fixture.app.uninstall(true).is_err());
+    assert!(fixture.run("status").is_err());
+    assert!(fixture.run("start").is_err());
+    assert!(fixture.run("restart --yes").is_err());
     assert_eq!(fixture.mac.borrow().images, 1);
-    fixture.set("tmpfs.size='4G'");
-    assert!(fixture.run("start tmpfs").is_err());
+
+    fixture.set(&fixture.app.defaults(Tmpfs)?);
+    assert!(fixture.run("start").is_err());
     assert_eq!(fixture.mac.borrow().creates, 0);
     fixture.mac.borrow_mut().foreign = true;
-    assert!(fixture.run("stop apfs --yes").is_err());
+    assert!(fixture.run("stop --yes").is_err());
     fixture.mac.borrow_mut().foreign = false;
     fixture.mac.borrow_mut().apfs = "已有分区".into();
-    assert!(fixture.run("stop apfs --yes").is_err());
+    assert!(fixture.run("stop --yes").is_err());
     fixture.mac.borrow_mut().apfs.clear();
-    assert!(fixture.mac.borrow().attached);
-    fixture.set("无效配置");
-    fixture.run("stop apfs --yes")?;
+    fixture.run("stop --yes")?;
     assert!(!fixture.mac.borrow().attached);
     assert!(!exists(&fixture.app.state_path(Apfs))?);
     Ok(())
@@ -281,62 +289,28 @@ fn interrupted_attach_remains_accounted_for_until_safe_cleanup() -> Result<()> {
 #[test]
 fn interrupted_attach_does_not_detach_reused_device_number() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true");
+    fixture.set(&fixture.app.defaults(Apfs)?);
     fixture.mac.borrow_mut().info_failures = 2;
-    assert!(fixture.run("start apfs").is_err());
+    assert!(fixture.run("start").is_err());
     let node = fixture.dir.path().join("dev/disk42");
     fs::rename(&node, node.with_extension("old"))?;
     fs::File::create_new(&node)?;
-    assert!(fixture.run("stop apfs --yes").is_err());
+    assert!(fixture.run("stop --yes").is_err());
     assert!(fixture.mac.borrow().attached);
-    Ok(())
-}
-
-#[test]
-fn restart_preserves_disk_if_other_disk_cannot_release_capacity() -> Result<()> {
-    for busy in [Tmpfs, Apfs] {
-        let mut fixture = Fixture::ready();
-        let large_tmp = "tmpfs.size='6G'\napfs.enabled=true\napfs.size='2G'";
-        let large_apfs = "tmpfs.size='2G'\napfs.enabled=true\napfs.size='6G'";
-        let (initial, changed) = if busy == Tmpfs {
-            (large_tmp, large_apfs)
-        } else {
-            (large_apfs, large_tmp)
-        };
-        fixture.set(initial);
-        fixture.run("start")?;
-        let tmp = format!("{}/keep", fixture.mac.borrow().tmp);
-        let apfs = format!("{}/keep", fixture.mac.borrow().apfs);
-        fs::write(&tmp, "保留")?;
-        fs::write(&apfs, "保留")?;
-        fixture.mac.borrow_mut().tmp_busy = busy == Tmpfs;
-        fixture.mac.borrow_mut().apfs_busy = busy == Apfs;
-        fixture.set(changed);
-        assert!(fixture.run("restart --yes").is_err());
-        assert_eq!(fs::read_to_string(&tmp)?, "保留");
-        assert_eq!(fs::read_to_string(&apfs)?, "保留");
-        fixture.mac.borrow_mut().tmp_busy = false;
-        fixture.mac.borrow_mut().apfs_busy = false;
-        fixture.run("restart --yes")?;
-        assert!(!exists(&tmp)? && !exists(&apfs)?);
-    }
     Ok(())
 }
 
 #[test]
 fn failed_tmpfs_mount_releases_unused_path() -> Result<()> {
     let mut fixture = Fixture::ready();
+    let path = fixture.app.load()?.disk.path;
     fixture.mac.borrow_mut().mount_failure = Some(MountFailure::BeforeMount);
-    assert!(fixture.run("start tmpfs").is_err());
+    assert!(fixture.run("start").is_err());
     assert!(!exists(&fixture.app.state_path(Tmpfs))?);
-
-    let path = format!("{}/tmpfs", fixture.app.home);
-    fs::remove_dir(&path)?;
-    symlink(&fixture.app.home, &path)?;
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true");
-    fixture.run("start apfs")?;
-    fixture.run("stop apfs --yes")?;
-    fixture.app.uninstall(true)?;
+    assert!(!exists(&path)?);
+    fixture.mac.borrow_mut().mount_failure = None;
+    fixture.run("start")?;
+    fixture.run("stop --yes")?;
     Ok(())
 }
 
@@ -346,9 +320,9 @@ fn failed_tmpfs_command_keeps_unconfirmed_mount() -> Result<()> {
         let mut fixture = Fixture::ready();
         fixture.mac.borrow_mut().mount_failure = Some(MountFailure::AfterMount);
         fixture.mac.borrow_mut().fail_mount_query = query_fails;
-        assert!(fixture.run("start tmpfs").is_err());
+        assert!(fixture.run("start").is_err());
         assert!(exists(&fixture.app.state_path(Tmpfs))?);
-        assert!(fixture.run("stop tmpfs --yes").is_err());
+        assert!(fixture.run("stop --yes").is_err());
         assert!(!fixture.mac.borrow().tmp.is_empty());
     }
     Ok(())
@@ -358,160 +332,140 @@ fn failed_tmpfs_command_keeps_unconfirmed_mount() -> Result<()> {
 fn unverified_tmpfs_is_not_silently_forgotten_or_unmounted() -> Result<()> {
     let mut fixture = Fixture::ready();
     fixture.mac.borrow_mut().fail_mount_query = true;
-    assert!(fixture.run("start tmpfs").is_err());
+    assert!(fixture.run("start").is_err());
     let path = fixture.mac.borrow().tmp.clone();
     assert!(!path.is_empty());
     assert!(exists(&fixture.app.state_path(Tmpfs))?);
-    for command in [
-        "status tmpfs",
-        "start tmpfs",
-        "stop tmpfs --yes",
-        "restart tmpfs --yes",
-    ] {
+    for command in ["status", "start", "stop --yes", "restart --yes"] {
         assert!(fixture.run(command).is_err(), "{command}");
     }
-    assert!(fixture.app.uninstall(true).is_err());
     assert_eq!(fixture.mac.borrow().tmp, path);
     fixture.mac.borrow_mut().tmp.clear();
-    fixture.run("start tmpfs")?;
-    fixture.run("stop tmpfs --yes")?;
+    fixture.run("start")?;
+    fixture.run("stop --yes")?;
     Ok(())
 }
 
 #[test]
-fn legacy_apfs_state_resumes_and_keeps_the_original_format() -> Result<()> {
+fn conflicting_records_block_lifecycle_commands() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("tmpfs.enabled=false\napfs.enabled=true");
-    fixture.run("start apfs")?;
-    let path = fixture.app.state_path(Apfs);
-    let mount = fixture.mac.borrow().apfs.clone();
-    let legacy = format!(
-        r#"
-boot = "0"
-path = "{mount}"
-device = "/dev/disk42"
-id = "uuid"
-mib = 512
-pending = true
-"#
-    );
-    fs::write(&path, &legacy)?;
-    fixture.run("start apfs")?;
-    let expected: toml::Table =
-        toml::from_str(&legacy.replace("pending = true", "pending = false"))?;
-    let actual: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
-    assert_eq!(actual, expected);
-    assert_eq!(fixture.mac.borrow().images, 1);
-    fs::write(&path, format!("{legacy}raw_inode = 42\n"))?;
-    assert!(fixture.run("stop apfs --yes").is_err());
+    fixture.run("start")?;
+    let apfs = fixture.app.defaults(Apfs)?;
+    fixture.app.create(Apfs, &apfs.disk, "0")?;
+    assert!(fixture.app.live("0").is_err());
+    for command in ["status", "start", "stop --yes", "restart --yes"] {
+        assert!(fixture.run(command).is_err(), "{command}");
+    }
+    assert!(fixture.mac.borrow().attached);
+    assert!(!fixture.mac.borrow().tmp.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unrelated_invalid_record_blocks_stop() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    fixture.set(&fixture.app.defaults(Apfs)?);
+    fixture.run("start")?;
+    fs::write(fixture.app.state_path(Tmpfs), "损坏记录")?;
+    assert!(fixture.run("status").is_err());
+    assert!(fixture.run("stop --yes").is_err());
     assert!(fixture.mac.borrow().attached);
     Ok(())
 }
 
 #[test]
-fn restart_continues_when_other_disk_is_busy_but_capacity_is_sufficient() -> Result<()> {
+fn tmpfs_cleanup_only_removes_its_empty_mount_point() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("tmpfs.size='3G'\napfs.enabled=true\napfs.size='2G'");
+    let path = fixture.app.load()?.disk.path;
+    fs::create_dir(&path)?;
     fixture.run("start")?;
-    fixture.mac.borrow_mut().tmp_busy = true;
-    fixture.set("tmpfs.size='1G'\napfs.enabled=true\napfs.size='5G'");
-    assert!(fixture.run("restart --yes").is_err());
-    let tmpfs = fixture.app.current(Tmpfs, "0")?.unwrap();
-    let apfs = fixture.app.current(Apfs, "0")?.unwrap();
-    assert_eq!((tmpfs.mib, apfs.mib), (3072, 5120));
-    assert!(!apfs.needs_initialization());
-    Ok(())
-}
+    fixture.run("stop --yes")?;
+    assert!(exists(&path)?);
+    fs::remove_dir(&path)?;
 
-#[test]
-fn elevation_replans_before_touching_either_disk() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true");
     fixture.run("start")?;
-    fixture.app.admin = false;
-    assert_eq!(fixture.run("status")?, ManageOutcome::Done);
-    assert_eq!(fixture.run("restart --yes")?, ManageOutcome::NeedsAdmin);
-    assert_eq!(fixture.mac.borrow().images, 1);
-    assert_eq!(fixture.mac.borrow().creates, 1);
-    fixture.set("apfs.enabled=false\ntmpfs.size='1G'");
-    fixture.app.admin = true;
-    fixture.run("restart --yes")?;
-    assert!(!fixture.mac.borrow().attached);
-    assert_eq!(fixture.app.current(Tmpfs, "0")?.unwrap().mib, 1024);
-    Ok(())
-}
+    fixture.run("stop --yes")?;
+    assert!(!exists(&path)?);
 
-#[test]
-fn stop_identifies_disk_with_invalid_record() -> Result<()> {
-    for kind in [Tmpfs, Apfs] {
-        let mut fixture = Fixture::ready();
-        fs::write(fixture.app.state_path(kind), "无效记录")?;
-        let error = fixture.run("stop --yes").unwrap_err();
-        assert!(error.to_string().contains(kind.name()), "{error:#}");
-        assert!(format!("{error:#}").contains("Failed to parse the disk state file"));
-    }
-    Ok(())
-}
-
-#[test]
-fn targeted_stop_ignores_unrelated_invalid_record() -> Result<()> {
-    let mut fixture = Fixture::ready();
-    fixture.set("apfs.enabled=true");
     fixture.run("start")?;
-    fs::write(fixture.app.state_path(Tmpfs), "无效记录")?;
-    fixture.app.admin = false;
-    assert_eq!(fixture.run("status apfs")?, ManageOutcome::Done);
-    assert_eq!(fixture.run("stop --yes apfs")?, ManageOutcome::Done);
-    assert!(!fixture.mac.borrow().attached);
-    assert!(!fixture.mac.borrow().tmp.is_empty());
+    fixture.mac.borrow_mut().unmount = Some(UnmountPoint::Replace);
+    fixture.run("stop --yes")?;
+    assert!(exists(&path)?);
+    assert!(exists(&format!("{path}.old"))?);
+    fs::remove_dir(&path)?;
+
+    fixture.run("start")?;
+    fixture.mac.borrow_mut().unmount = Some(UnmountPoint::Populate);
+    fixture.run("stop --yes")?;
+    assert_eq!(fs::read_to_string(format!("{path}/data"))?, "keep");
+    fs::remove_file(format!("{path}/data"))?;
+    fs::remove_dir(&path)?;
+
+    fixture.run("start")?;
+    fixture.mac.borrow_mut().unmount = Some(UnmountPoint::File);
+    fixture.run("stop --yes")?;
+    assert_eq!(fs::read_to_string(path)?, "keep");
     Ok(())
 }
 
 #[test]
 fn tmpfs_batches_directories_and_marker_once_per_mount() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set("log_level='debug'\n[tmpfs]\ndirectories=['Cache/Chrome','Cache/Music','Cache/Chrome','下载 目录']");
-    let path = format!("{}/tmpfs", fixture.app.home);
-    fs::create_dir(&path)?;
+    let mut config = fixture.app.load()?;
+    config.disk.directories = vec![
+        "Cache/Chrome".into(),
+        "Cache/Music".into(),
+        "下载 目录".into(),
+    ];
+    fixture.set(&config);
     fixture.run("_auto tmpfs")?;
-    fixture.run("start tmpfs")?;
+    fixture.run("start")?;
     assert_eq!(fixture.mac.borrow().batches, 1);
     for sub in ["Cache", "Cache/Chrome", "Cache/Music", "下载 目录"] {
-        let meta = fs::symlink_metadata(format!("{path}/{sub}"))?;
+        let meta = fs::symlink_metadata(format!("{}/{sub}", config.disk.path))?;
         assert!(meta.is_dir());
         assert_eq!(std::os::unix::fs::MetadataExt::mode(&meta) & 0o777, 0o700);
     }
-    assert!(fs::metadata(format!("{path}/.metadata_never_index"))?.is_file());
+    assert!(fs::metadata(format!("{}/.metadata_never_index", config.disk.path))?.is_file());
     Ok(())
 }
 
 #[test]
-fn nested_mount_point_and_empty_initialization_use_one_batch() -> Result<()> {
+fn nested_mount_point_keeps_parent_and_skips_empty_initialization() -> Result<()> {
     let mut fixture = Fixture::ready();
-    fixture.set(
-        "[tmpfs]\nmount_point='~/nested/volume'\ndirectories=[]\nexclude_from_spotlight=false",
-    );
-    fixture.run("start tmpfs")?;
+    let mut config = fixture.app.load()?;
+    let parent = format!("{}/nested", fixture.app.home);
+    config.disk.path = format!("{parent}/volume");
+    config.disk.exclude_from_spotlight = false;
+    fixture.set(&config);
+    fixture.run("start")?;
     assert_eq!(fixture.mac.borrow().batches, 1);
     assert!(!exists(&format!(
         "{}/.metadata_never_index",
-        fixture.mac.borrow().tmp
+        config.disk.path
     ))?);
+    fixture.run("stop --yes")?;
+    assert!(!exists(&config.disk.path)?);
+    assert!(exists(&parent)?);
     Ok(())
 }
 
 #[test]
 fn retry_rejects_linked_directories_and_preserves_existing_files() -> Result<()> {
     let mut fixture = Fixture::ready();
+    let mut config = fixture.app.load()?;
+    config.disk.directories = vec!["Downloads".into(), "Cache/Chrome".into()];
+    fixture.set(&config);
+
     fixture.mac.borrow_mut().no_downloads = true;
-    assert!(fixture.run("start tmpfs").is_err());
+    assert!(fixture.run("start").is_err());
     fixture.mac.borrow_mut().no_downloads = false;
-    let path = fixture.mac.borrow().tmp.clone();
+    let path = &config.disk.path;
     let outside = fixture.dir.path().join("outside");
     fs::create_dir(&outside)?;
     let cache = format!("{path}/Cache");
     symlink(&outside, &cache)?;
-    assert!(fixture.run("start tmpfs").is_err());
+    assert!(fixture.run("start").is_err());
     assert!(!outside.join("Chrome").exists());
     assert!(
         fixture
@@ -520,10 +474,11 @@ fn retry_rejects_linked_directories_and_preserves_existing_files() -> Result<()>
             .unwrap()
             .needs_initialization()
     );
+
     fs::remove_file(cache)?;
     let marker = format!("{path}/.metadata_never_index");
     fs::write(&marker, "保留")?;
-    fixture.run("start tmpfs")?;
+    fixture.run("start")?;
     assert_eq!(fs::read_to_string(marker)?, "保留");
     assert_eq!(fixture.mac.borrow().creates, 1);
     assert!(
@@ -532,6 +487,41 @@ fn retry_rejects_linked_directories_and_preserves_existing_files() -> Result<()>
             .current(Tmpfs, "0")?
             .unwrap()
             .needs_initialization()
+    );
+    Ok(())
+}
+
+#[test]
+fn status_and_start_report_interrupted_deployment_but_stop_can_proceed() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    fixture.run("start")?;
+    let path = format!("{}/deployment.plist", fixture.app.base);
+    fs::write(&path, "部署回滚记录")?;
+    for command in ["status", "start", "_auto tmpfs", "restart --yes"] {
+        assert!(fixture.run(command).is_err(), "{command}");
+    }
+    fixture.run("stop --yes")?;
+    assert!(exists(&path)?);
+    assert!(fixture.mac.borrow().tmp.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stopped_status_checks_service_health_without_repairing() -> Result<()> {
+    let mut fixture = Fixture::ready();
+    assert_eq!(fixture.run("status")?, ManageOutcome::Done);
+    fixture.mac.borrow_mut().loaded.clear();
+    assert!(fixture.run("status").is_err());
+    fixture.mac.borrow_mut().disabled = true;
+    assert_eq!(fixture.run("status")?, ManageOutcome::Done);
+    fixture.mac.borrow_mut().disabled = false;
+
+    fixture.set(&fixture.app.defaults(Apfs)?);
+    fixture.mac.borrow_mut().offline = true;
+    assert_eq!(fixture.run("status")?, ManageOutcome::Done);
+    assert_eq!(
+        (fixture.mac.borrow().creates, fixture.mac.borrow().images),
+        (0, 0)
     );
     Ok(())
 }

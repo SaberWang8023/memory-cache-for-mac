@@ -214,22 +214,13 @@ impl App {
     }
 
     pub(super) fn create_apfs(&self, disk: &Disk, boot: &str) -> Result<State> {
-        let name = disk
-            .volume_name
-            .as_deref()
-            .context("Missing APFS volume name")?;
+        let name = DiskKind::Apfs.relative_mount(&self.volumes, &disk.path)?;
         self.available(&disk.path)?;
         let device = self.attach(disk)?;
         let inode = self
             .device_inode(&device)?
             .with_context(|| format!("Could not find the new RAM disk device {device}"))?;
-        let attached = State {
-            boot: boot.into(),
-            path: disk.path.clone(),
-            device,
-            mib: disk.mib,
-            phase: DiskPhase::Attached { inode },
-        };
+        let attached = State::pending(disk, boot, device, DiskPhase::Attached { inode });
         // 分区开始后映像可能已非空，回滚仍须核对最初的设备节点。
         let mut check = ImageCheck::Blank;
         let result = (|| -> Result<State> {
@@ -271,13 +262,20 @@ impl App {
         }
     }
 
-    pub(super) fn stop_apfs(&self, state: &State) -> Result<()> {
-        let check = if state.raw_inode().is_some() {
+    fn image_check(state: &State) -> ImageCheck {
+        if state.raw_inode().is_some() {
             ImageCheck::Blank
         } else {
             ImageCheck::PartitioningOrMounted
-        };
-        self.detach(state, check)
+        }
+    }
+
+    pub(super) fn verify_apfs_image(&self, state: &State) -> Result<()> {
+        self.image(state, Self::image_check(state))
+    }
+
+    pub(super) fn stop_apfs(&self, state: &State) -> Result<()> {
+        self.detach(state, Self::image_check(state))
     }
 }
 

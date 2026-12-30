@@ -1,72 +1,93 @@
-use crate::disk::DiskKind;
-use crate::system::{App, atomic_batch, confirm, elevate, protected_file, read};
+use crate::{disk::DiskKind, i18n::tr, system::App};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::{env, fs, io::Write, process::Command};
 
-const TEMPLATE: &str = include_str!("../config/config.example.toml");
-// APFS 至少需要 8 MiB，整 MiB 配置还要为 GPT 和分区对齐留出空间。
-const MIN_APFS_MIB: u64 = 9;
+use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
-#[serde(rename_all = "lowercase")]
+pub const SCHEMA: &str = "1";
+
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Level {
     Error,
     Warn,
     Info,
     Debug,
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Disk {
-    pub enabled: bool,
-    pub auto_start: bool,
-    pub size: String,
-    pub directories: Vec<String>,
-    pub exclude_from_spotlight: bool,
-    pub mount_point: Option<String>,
-    pub volume_name: Option<String>,
-    #[serde(skip)]
-    pub path: String,
-    #[serde(skip)]
-    pub mib: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    log_level: Level,
-    tmpfs: Disk,
-    apfs: Disk,
-}
-
-pub struct Config {
-    pub level: Level,
-    tmpfs: Disk,
-    apfs: Disk,
-    pub limit: u64,
-}
-
-impl Config {
-    pub fn disk(&self, kind: DiskKind) -> &Disk {
-        match kind {
-            DiskKind::Tmpfs => &self.tmpfs,
-            DiskKind::Apfs => &self.apfs,
+impl Level {
+    pub const ALL: [Self; 4] = [Self::Error, Self::Warn, Self::Info, Self::Debug];
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.name() == text)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
         }
     }
 }
 
-pub fn capacity(total: u64, limit: u64) -> Result<()> {
-    ensure!(
-        total <= limit,
-        "The combined RAM disk size of {total} MiB exceeds the limit of 50% of physical memory ({limit} MiB)"
-    );
-    Ok(())
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disk {
+    pub auto_start: bool,
+    pub size: String,
+    pub directories: Vec<String>,
+    pub exclude_from_spotlight: bool,
+    pub path: String,
+    pub mib: u64,
 }
 
-fn size(value: &str, memory: u64) -> Result<u64> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub kind: DiskKind,
+    pub disk: Disk,
+    pub level: Level,
+}
+
+impl Config {
+    pub fn switch_backend(&mut self, app: &App, kind: DiskKind) -> Result<()> {
+        if kind != self.kind {
+            self.disk.path = app.defaults(kind)?.disk.path;
+            self.kind = kind;
+        }
+        Ok(())
+    }
+    pub fn arguments(&self) -> Vec<String> {
+        let disk = &self.disk;
+        let (key, path) = match self.kind {
+            DiskKind::Tmpfs => ("--mount-point", disk.path.as_str()),
+            DiskKind::Apfs => ("--name", disk.path.rsplit('/').next().unwrap_or_default()),
+        };
+        let mut args: Vec<String> = [
+            "_auto",
+            "--schema-version",
+            SCHEMA,
+            "--type",
+            self.kind.name(),
+            "--size",
+            &disk.size,
+            key,
+            path,
+            "--log-level",
+            self.level.name(),
+            "--exclude-from-spotlight",
+            if disk.exclude_from_spotlight {
+                "on"
+            } else {
+                "off"
+            },
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for dir in &disk.directories {
+            args.extend(["--directory".to_owned(), dir.clone()]);
+        }
+        args
+    }
+}
+
+pub(crate) fn size(value: &str, memory: u64) -> Result<u64> {
     if value == "auto" {
         return Ok(if memory <= 16 << 30 {
             512
@@ -76,21 +97,39 @@ fn size(value: &str, memory: u64) -> Result<u64> {
             2048
         });
     }
+    let err = tr(
+        "容量应为 auto 或正整数加 M、G",
+        "Use auto or a positive integer followed by M or G",
+    );
     let (digits, factor) = if let Some(v) = value.strip_suffix(['m', 'M']) {
         (v, 1)
     } else if let Some(v) = value.strip_suffix(['g', 'G']) {
         (v, 1024)
     } else {
-        bail!("Use 'auto' or a positive integer followed by M or G")
+        bail!(err)
     };
     ensure!(
         !digits.is_empty()
             && digits.len() <= 12
             && !digits.starts_with('0')
             && digits.bytes().all(|b| b.is_ascii_digit()),
-        "Expected a positive integer of up to 12 digits with no leading zeros"
+        err
     );
     Ok(digits.parse::<u64>()? * factor)
+}
+
+pub fn directory(base: &str, path: &str) -> Result<()> {
+    relative(path)?;
+    ensure!(
+        base.len() + 1 + path.len() < 1024,
+        tr("目录路径过长", "Directory path too long")
+    );
+    Ok(())
+}
+
+pub fn size_limits(kind: DiskKind, memory: u64) -> (u64, u64) {
+    let minimum = if kind == DiskKind::Apfs { 9 } else { 1 };
+    (minimum, memory / 2 / (1024 * 1024))
 }
 
 pub fn relative(path: &str) -> Result<()> {
@@ -99,210 +138,219 @@ pub fn relative(path: &str) -> Result<()> {
             && !matches!(s, "." | ".." | "~")
             && s.len() <= 255
             && !s.contains(|c: char| c.is_control() || c == ':')),
-        "Invalid relative path: {path:?}"
+        "{} {path:?}",
+        tr("无效的相对路径", "Invalid relative path")
     );
     Ok(())
 }
 
-impl Input {
-    fn decode(raw: &[u8], template: &str) -> Result<Self> {
-        let mut defaults: toml::Table = toml::from_str(template)?;
-        // 未修改的配置与内置模板相同，只需解析一次。
-        if !raw.is_empty() && raw != template.as_bytes() {
-            let input: toml::Table =
-                toml::from_str(std::str::from_utf8(raw)?).context("Invalid TOML syntax")?;
-            for (key, value) in input {
-                match (defaults.get_mut(&key), value) {
-                    (Some(toml::Value::Table(table)), toml::Value::Table(fields)) => {
-                        table.extend(fields);
-                    }
-                    (_, value) => {
-                        defaults.insert(key, value);
-                    }
-                }
-            }
-        }
-        defaults
-            .try_into()
-            .context("Invalid configuration field or value type")
-    }
-
-    fn resolve(
-        self,
-        supports_tmpfs: bool,
-        home: &str,
-        volumes: &str,
-        memory: u64,
-    ) -> Result<Config> {
-        let (mut tmpfs, mut apfs) = (self.tmpfs, self.apfs);
-        ensure!(
-            tmpfs.volume_name.is_none() && apfs.mount_point.is_none(),
-            "Use mount_point for tmpfs and volume_name for apfs"
-        );
-        ensure!(
-            supports_tmpfs || !tmpfs.enabled,
-            "Enabling tmpfs requires mount_tmpfs"
-        );
-        ensure!(
-            memory > 0,
-            "Could not determine the amount of physical memory"
-        );
-        let limit = memory / 2 / (1024 * 1024);
-        let mut total = 0;
-        for (kind, disk, base) in [
-            (DiskKind::Tmpfs, &mut tmpfs, home),
-            (DiskKind::Apfs, &mut apfs, volumes),
-        ] {
-            let name = kind.name();
-            disk.path = if kind == DiskKind::Tmpfs {
-                let path = disk.mount_point.as_deref().context("Missing mount_point")?;
-                if let Some(rel) = path.strip_prefix("~/") {
-                    format!("{}/{rel}", home)
-                } else {
-                    path.into()
-                }
-            } else {
-                let vol = disk.volume_name.as_deref().context("Missing volume_name")?;
-                format!("{}/{vol}", volumes)
-            };
-            kind.relative_mount(base, &disk.path)?;
-            for dir in &disk.directories {
-                relative(dir).with_context(|| format!("Invalid entry in {name}.directories"))?;
-                ensure!(
-                    disk.path.len() + 1 + dir.len() < 1024,
-                    "Directory path is too long"
-                );
-            }
-            disk.mib = size(&disk.size, memory)
-                .with_context(|| format!("Invalid value for {name}.size"))?;
-            if disk.enabled {
-                ensure!(
-                    kind != DiskKind::Apfs || disk.mib >= MIN_APFS_MIB,
-                    "apfs.size must be at least {MIN_APFS_MIB} MiB to accommodate the GUID partition table"
-                );
-                total += disk.mib;
-            }
-        }
-        capacity(total, limit)?;
-        Ok(Config {
-            tmpfs,
-            apfs,
-            level: self.log_level,
-            limit,
-        })
+#[derive(Debug)]
+pub struct FutureSchema;
+impl std::fmt::Display for FutureSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(
+            "服务配置版本不受支持，请使用匹配的新版程序",
+            "Unsupported service schema. Use a newer ramdisk.",
+        ))
     }
 }
+impl std::error::Error for FutureSchema {}
 
 impl App {
-    pub fn template(&self) -> String {
-        if self.tmpfs {
-            TEMPLATE.into()
-        } else {
-            TEMPLATE
-                .replace("[tmpfs]\nenabled = true", "[tmpfs]\nenabled = false")
-                .replace("[apfs]\nenabled = false", "[apfs]\nenabled = true")
-        }
-    }
-
-    pub fn parse(&self, raw: &[u8]) -> Result<Config> {
-        let input = Input::decode(raw, &self.template())?;
-        let memory = self.physical_memory()?;
-        input.resolve(self.tmpfs, &self.home, &self.volumes, memory)
-    }
-
-    pub fn validate(&self, raw: &[u8]) -> Result<Config> {
-        let config = self.parse(raw)?;
-        for kind in DiskKind::ALL {
-            let disk = config.disk(kind);
-            if disk.enabled {
-                self.check_mount(kind, &disk.path)?;
-            }
-        }
+    pub fn defaults(&self, kind: DiskKind) -> Result<Config> {
+        let mut config = Config {
+            kind,
+            level: Level::Warn,
+            disk: Disk {
+                auto_start: true,
+                size: "auto".into(),
+                directories: vec![],
+                exclude_from_spotlight: true,
+                mib: 0,
+                path: format!(
+                    "{}/Ramdisk",
+                    if kind == DiskKind::Tmpfs {
+                        &self.home
+                    } else {
+                        &self.volumes
+                    }
+                ),
+            },
+        };
+        self.validate(&mut config)?;
         Ok(config)
     }
 
-    pub fn config_path(&self) -> String {
-        format!("{}/config.toml", self.base)
-    }
-
-    pub fn raw(&self) -> Result<Vec<u8>> {
-        let path = self.config_path();
-        protected_file(&path)?;
-        read(&path, 1024 * 1024)
-    }
-
-    pub fn load(&self) -> Result<Config> {
-        self.parse(&self.raw()?)
-    }
-
-    pub fn save(&self, expected: &str, data: &[u8]) -> Result<()> {
-        ensure!(
-            self.admin,
-            "Saving the configuration requires administrator privileges"
-        );
-        let _lock = self.lock()?;
-        let old = self.raw()?;
-        ensure!(
-            digest(&old) == expected,
-            "Another process changed the configuration. Your changes were not saved."
-        );
-        ensure!(
-            data.len() <= 1024 * 1024,
-            "The configuration file exceeds 1 MiB"
-        );
-        self.validate(data)?;
-        let suffix = if self.parse(&old).is_ok() {
-            "bak"
-        } else {
-            "invalid"
+    // 配置解码只做值校验。检查挂载点占用需持锁，且要排除当前盘本身。
+    pub fn validate(&self, config: &mut Config) -> Result<()> {
+        let disk = &mut config.disk;
+        let base = match config.kind {
+            DiskKind::Tmpfs => {
+                ensure!(
+                    self.tmpfs,
+                    tr("系统不支持 tmpfs", "This system does not support tmpfs")
+                );
+                if let Some(relative) = disk.path.strip_prefix("~/") {
+                    disk.path = format!("{}/{relative}", self.home);
+                }
+                &self.home
+            }
+            DiskKind::Apfs => &self.volumes,
         };
-        let path = self.config_path();
-        atomic_batch(
-            &[
-                (&format!("{path}.{suffix}"), &old, 0o644),
-                (&path, data, 0o644),
-            ],
-            || {},
-        )?;
-        println!("Saved the configuration to {path}. Running disks are unchanged.");
+        config.kind.relative_mount(base, &disk.path)?;
+        let mut seen = HashSet::new();
+        for dir in &disk.directories {
+            directory(&disk.path, dir)?;
+            ensure!(
+                seen.insert(dir),
+                "{} {dir:?}",
+                tr("目录重复", "Duplicate directory")
+            );
+        }
+        let memory = self.physical_memory()?;
+        ensure!(
+            memory > 0,
+            tr("无法获取物理内存容量", "Cannot determine physical memory")
+        );
+        disk.mib = size(&disk.size, memory)?;
+        let (minimum, limit) = size_limits(config.kind, memory);
+        ensure!(
+            disk.mib <= limit,
+            "{} ({limit} MiB)",
+            tr(
+                "容量超过物理内存的 50%",
+                "Size exceeds 50% of physical memory"
+            )
+        );
+        ensure!(
+            disk.mib >= minimum,
+            tr("APFS 容量至少为 9 MiB", "APFS requires at least 9 MiB")
+        );
+        // 目录既需序列化成 XML，又必须能装入 launchd 的单次 exec 参数。
+        let bytes: usize = config
+            .arguments()
+            .iter()
+            .map(|a| a.len() + 1 + std::mem::size_of::<usize>())
+            .sum();
+        ensure!(
+            bytes <= 128 * 1024,
+            tr("服务启动参数过长", "Service arguments are too long")
+        );
         Ok(())
     }
 
-    pub fn edit(&self, reset: bool) -> Result<()> {
-        ensure!(!self.admin, "Run 'ramdisk config' as a regular user");
-        let old = self.raw()?;
-        let data = if reset {
-            confirm("This will restore the default configuration.")?;
-            self.template().into_bytes()
-        } else {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("config.toml");
-            fs::File::create(&path)?.write_all(&old)?;
-            let editor = env::var("EDITOR").unwrap_or_else(|_| "nano".into());
-            loop {
-                let mut args = editor.split_whitespace();
-                let status = Command::new(args.next().context("EDITOR cannot be empty")?)
-                    .args(args)
-                    .arg(&path)
-                    .status()?;
-                ensure!(status.success(), "The editor exited with an error");
-                let bytes = read(&path, 1024 * 1024)?;
-                if bytes == old {
-                    return Ok(());
+    pub fn parse_arguments(&self, args: &[&str], auto_start: bool) -> Result<Config> {
+        let invalid = tr("无效的服务配置参数", "Invalid service arguments");
+        let [
+            "_auto",
+            "--schema-version",
+            schema,
+            "--type",
+            kind,
+            rest @ ..,
+        ] = args
+        else {
+            if matches!(args,["_auto","--schema-version",v,..] if *v!=SCHEMA) {
+                return Err(FutureSchema.into());
+            }
+            bail!(invalid)
+        };
+        if *schema != SCHEMA {
+            return Err(FutureSchema.into());
+        }
+        let kind = DiskKind::ALL
+            .into_iter()
+            .find(|k| k.name() == *kind)
+            .context(invalid)?;
+        let mut cfg = self.defaults(kind)?;
+        cfg.disk.auto_start = auto_start;
+        let mut seen = HashSet::new();
+        for pair in rest.chunks(2) {
+            let [key, value] = pair else { bail!(invalid) };
+            ensure!(*key == "--directory" || seen.insert(*key), invalid);
+            match *key {
+                "--size" => cfg.disk.size = (*value).into(),
+                "--mount-point" if kind == DiskKind::Tmpfs => cfg.disk.path = (*value).into(),
+                "--name" if kind == DiskKind::Apfs => {
+                    cfg.disk.path = format!("{}/{value}", self.volumes)
                 }
-                match self.validate(&bytes) {
-                    Ok(_) => break bytes,
-                    Err(e) => {
-                        eprintln!("Invalid configuration: {e:#}");
-                        confirm("Continue editing?")?;
+                "--directory" => cfg.disk.directories.push((*value).to_owned()),
+                "--log-level" => {
+                    cfg.level = Level::parse(value).context(invalid)?;
+                }
+                "--exclude-from-spotlight" => {
+                    cfg.disk.exclude_from_spotlight = match *value {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!(invalid),
                     }
                 }
+                _ => bail!(invalid),
             }
-        };
-        elevate(&self.binary(), &["_save", &digest(&old)], Some(&data))
+        }
+        ensure!(
+            seen.contains("--size") && (seen.contains("--mount-point") || seen.contains("--name")),
+            invalid
+        );
+        self.validate(&mut cfg)?;
+        Ok(cfg)
     }
-}
 
-pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    pub fn raw_service(&self) -> Result<Option<(DiskKind, Vec<u8>)>> {
+        let mut found = None;
+        for kind in DiskKind::ALL {
+            let Some(bytes) = self.read_definition(kind)? else {
+                continue;
+            };
+            ensure!(
+                found.is_none(),
+                tr(
+                    "检测到多个服务定义，拒绝接管",
+                    "Multiple service definitions found. Refusing to take over."
+                )
+            );
+            found = Some((kind, bytes));
+        }
+        Ok(found)
+    }
+
+    pub fn parse_service(&self, kind: DiskKind, bytes: &[u8]) -> Result<Config> {
+        let error = tr(
+            "服务配置损坏或与安装不匹配",
+            "Invalid or mismatched service definition",
+        );
+        let plist: plist::Value = plist::from_bytes(bytes).context(error)?;
+        let dict = plist.as_dictionary().context(error)?;
+        let args = dict
+            .get("ProgramArguments")
+            .and_then(|v| v.as_array())
+            .context(error)?
+            .iter()
+            .map(|v| v.as_string().context(error))
+            .collect::<Result<Vec<_>>>()?;
+        let (exe, args) = args.split_first().context(error)?;
+        ensure!(*exe == self.binary(), error);
+        let auto = dict
+            .get("RunAtLoad")
+            .and_then(|v| v.as_boolean())
+            .context(error)?;
+        let cfg = self.parse_arguments(args, auto)?;
+        ensure!(cfg.kind == kind, error);
+        let expected: plist::Value = plist::from_bytes(&self.service_xml(&cfg)?)?;
+        // launchd 的执行目标、日志和所有其他字段都只能由程序生成。
+        let mut actual = dict.clone();
+        actual.remove("ProgramArguments");
+        let mut known = expected.into_dictionary().context(error)?;
+        known.remove("ProgramArguments");
+        ensure!(actual == known, error);
+        Ok(cfg)
+    }
+
+    pub fn load(&self) -> Result<Config> {
+        let (kind, data) = self.raw_service()?.context(tr(
+            "缺少服务配置，请执行 ramdisk init",
+            "Missing service configuration. Run ramdisk init.",
+        ))?;
+        self.parse_service(kind, &data)
+    }
 }

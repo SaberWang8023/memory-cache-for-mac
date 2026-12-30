@@ -1,5 +1,5 @@
 use super::{App, RunAs, output, protected_file};
-use crate::config::{Level, relative};
+use crate::config::{Level, directory};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{AtFlags, CWD, FileType, Mode, OFlags, mkdirat, openat, statat},
@@ -69,7 +69,6 @@ fn open_directory(parent: &Directory, path: &str) -> Result<Directory> {
 }
 
 fn create_relative(base: &Directory, path: &str) -> Result<()> {
-    relative(path)?;
     // 始终相对已打开的父目录操作，拒绝现有或并发替换的符号链接。
     // 相邻路径常共享多级父目录。每次从根重新打开整个前缀，拒绝任意一段的链接。
     // 前缀尚未创建或需要 chdir 兼容处理时，仍逐级处理。
@@ -99,10 +98,7 @@ pub(crate) fn prepare(base: &str, paths: &str, marker: bool) -> Result<bool> {
         Directory::Current => Some(root.identity()?),
     };
     for path in paths.split_terminator('\0') {
-        ensure!(
-            base.len() + 1 + path.len() < 1024,
-            "Directory path is too long"
-        );
+        directory(base, path)?;
         create_relative(&root, path).with_context(|| format!("Could not create {base}/{path}"))?;
         if let Some(identity) = original {
             root = open_directory(&Directory::Current, base)?;

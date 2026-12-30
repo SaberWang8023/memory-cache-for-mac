@@ -25,7 +25,7 @@ fn formula(hashes: &[String; 2]) -> String {
     let [arm_hash, intel_hash] = hashes;
     format!(
         r##"class Ramdisk < Formula
-  desc "Manage tmpfs and APFS RAM disks on macOS"
+  desc "Manage a tmpfs or APFS RAM disk on macOS"
   homepage "{PROJECT}"
   version "{VERSION}"
   license "MIT"
@@ -49,9 +49,9 @@ fn formula(hashes: &[String; 2]) -> String {
 
   def caveats
     <<~EOS
-      Run 'ramdisk setup' after installing or upgrading ramdisk.
-      Before uninstalling, back up your RAM disk data.
-      Then run 'ramdisk stop' followed by 'ramdisk uninstall'.
+      安装或升级 v2 后，请运行 ramdisk init。升级后的首次执行只更新系统副本。
+      从 v1 升级时请先备份盘内数据，再用 v1 程序执行 stop 和 uninstall --purge。
+      执行 brew uninstall ramdisk 前，请先备份数据并运行 ramdisk uninstall。
     EOS
   end
 
@@ -142,6 +142,9 @@ mod tests {
     fn urls_and_digests_match_architectures() {
         let hashes = ["a".repeat(64), "b".repeat(64)];
         let text = formula(&hashes);
+        assert!(text.contains("ramdisk init"));
+        assert!(!text.contains("ramdisk setup"));
+        assert!(text.contains("ramdisk uninstall"));
         for (i, target) in TARGETS.iter().enumerate() {
             assert!(text.contains(&format!(
                 "v{VERSION}/{}\"\n      sha256 \"{}\"",

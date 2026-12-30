@@ -1,6 +1,6 @@
 use super::fixture::Fixture;
 use crate::{
-    config::digest,
+    config::FutureSchema,
     disk::DiskKind::{Apfs, Tmpfs},
 };
 use anyhow::Result;
@@ -10,96 +10,132 @@ use std::{
 };
 
 #[test]
-fn defaults_and_capacity() -> Result<()> {
-    let mut fixture = Fixture::new();
+fn default_backend_size_and_capacity_boundaries() -> Result<()> {
+    let mut f = Fixture::new();
     for (mem, mib) in [(16, 512), (17, 1024), (48, 1024), (49, 2048)] {
-        fixture.mac.borrow_mut().mem = mem;
-        let config = fixture.app.validate(b"")?;
-        assert_eq!(config.disk(Tmpfs).mib, mib);
-        assert!(config.disk(Tmpfs).enabled && !config.disk(Apfs).enabled);
+        f.mac.borrow_mut().mem = mem;
+        for kind in [Tmpfs, Apfs] {
+            let cfg = f.app.defaults(kind)?;
+            assert_eq!(cfg.disk.mib, mib);
+            assert!(cfg.disk.auto_start && cfg.disk.exclude_from_spotlight);
+            assert_eq!(cfg.level.name(), "warn");
+            assert!(cfg.disk.directories.is_empty());
+            assert!(cfg.disk.path.ends_with("/Ramdisk"));
+        }
     }
-    fixture.app.tmpfs = false;
-    let config = fixture.app.validate(b"")?;
-    assert!(config.disk(Apfs).enabled && !config.disk(Tmpfs).enabled);
-    assert!(fixture.app.validate(b"[tmpfs]\nenabled=true").is_err());
-    fixture.app.tmpfs = true;
-    fixture.mac.borrow_mut().mem = 16;
-    fixture
-        .app
-        .validate(b"[tmpfs]\nsize='4G'\n[apfs]\nenabled=true\nsize='4096m'")?;
+    f.app.tmpfs = false;
+    assert!(f.app.defaults(Tmpfs).is_err());
+    let mut config = f.app.defaults(Apfs)?;
+    f.mac.borrow_mut().mem = 16;
+    for (size, ok) in [
+        ("9M", true),
+        ("8m", false),
+        ("8g", true),
+        ("8193m", false),
+        ("08G", false),
+        ("1.5G", false),
+        ("1T", false),
+        ("0m", false),
+        ("18446744073709551616G", false),
+    ] {
+        config.disk.size = size.into();
+        assert_eq!(f.app.validate(&mut config).is_ok(), ok, "{size}");
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_paths_and_directory_rules() -> Result<()> {
+    let f = Fixture::new();
+    for (kind, paths) in [
+        (Tmpfs, vec!["~", "~/", "~/../tmp", "/Users/test", "~//etc"]),
+        (Apfs, vec!["", "/", "-force", ".", "..", "a/b", "a:b"]),
+    ] {
+        for path in paths {
+            let mut cfg = f.app.defaults(kind)?;
+            cfg.disk.path = if kind == Tmpfs {
+                path.into()
+            } else {
+                format!("{}/{path}", f.app.volumes)
+            };
+            assert!(f.app.validate(&mut cfg).is_err(), "{path}");
+        }
+    }
+    let mut cfg = f.app.defaults(Tmpfs)?;
+    cfg.disk.path = "~/缓存 盘".into();
+    f.app.validate(&mut cfg)?;
+    assert_eq!(cfg.disk.path, format!("{}/缓存 盘", f.app.home));
+    for path in [
+        "/", "../a", "a//b", "a/", "x:y", "   ", "~", "a/../b", "a\nb",
+    ] {
+        cfg.disk.directories = vec![path.into()];
+        assert!(f.app.validate(&mut cfg).is_err(), "{path}");
+    }
+    cfg.disk.directories = vec!["目录".into(), "目录".into()];
+    assert!(f.app.validate(&mut cfg).is_err());
+    Ok(())
+}
+
+#[test]
+fn service_roundtrip_refuses_schema_conflicts_and_mismatched_executor() -> Result<()> {
+    let f = Fixture::ready();
+    for kind in [Tmpfs, Apfs] {
+        let mut c = f.app.defaults(kind)?;
+        c.disk.auto_start = false;
+        c.disk.directories = vec!["中文/空 格,逗号".into(), "--type".into(), "a & b".into()];
+        f.set(&c);
+        assert_eq!(f.app.load()?, c);
+        let mut d: plist::Dictionary = plist::from_bytes(&f.app.service_xml(&c)?)?;
+        let args = d
+            .get_mut("ProgramArguments")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        args[3] = "2".into();
+        let mut bytes = vec![];
+        plist::to_writer_xml(&mut bytes, &d)?;
+        assert!(
+            f.app
+                .parse_service(kind, &bytes)
+                .unwrap_err()
+                .is::<FutureSchema>()
+        );
+        let args = d
+            .get_mut("ProgramArguments")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        args[3] = "1".into();
+        args[0] = "/usr/bin/false".into();
+        bytes.clear();
+        plist::to_writer_xml(&mut bytes, &d)?;
+        assert!(f.app.parse_service(kind, &bytes).is_err());
+    }
+    let mut args = f.app.defaults(Tmpfs)?.arguments();
+    args.extend(["--size".into(), "3G".into()]);
     assert!(
-        fixture
-            .app
-            .validate(b"[tmpfs]\nsize='4G'\n[apfs]\nenabled=true\nsize='4097m'")
+        f.app
+            .parse_arguments(&args.iter().map(String::as_str).collect::<Vec<_>>(), true)
             .is_err()
     );
     Ok(())
 }
 
 #[test]
-fn strict_toml_and_paths() {
-    let fixture = Fixture::new();
-    for bad in [
-        "{",
-        "bad=true",
-        "log_level='trace'",
-        "[apfs]\nenabled=1",
-        "[tmpfs]\nauto_start='true'",
-        "[tmpfs]\nsize='1g'\nsize='1g'",
-        "[apfs]\nmount_point='~/tmp'",
-        "[tmpfs]\nvolume_name='bad'",
-        "[apfs]\ndirectories=[1]",
-        "[tmpfs]\npath='/'",
-    ] {
-        assert!(fixture.app.validate(bad.as_bytes()).is_err(), "{bad}");
-    }
-    for (key, values) in [
-        (
-            "tmpfs.size",
-            vec!["0m", "08G", "1.5G", "1T", "1", "18446744073709551616G"],
-        ),
-        (
-            "apfs.volume_name",
-            vec!["/", "-force", ".", "..", "a/b", "a:b", ""],
-        ),
-        (
-            "tmpfs.mount_point",
-            vec!["~", "~/", "~/../tmp", "/Users/test", "~//etc"],
-        ),
-    ] {
-        for value in values {
-            let bad = format!("{key}='{value}'");
-            assert!(fixture.app.validate(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-    for path in ["/", "../a", "a//b", "a/", "x:y", "   ", "~", "a/../b"] {
-        assert!(
-            fixture
-                .app
-                .validate(format!("apfs.directories=['{path}']").as_bytes())
-                .is_err()
-        );
-    }
-}
-
-#[test]
-fn configuration_preserves_comments_backups_and_conflicts() -> Result<()> {
-    let fixture = Fixture::ready();
-    let path = fixture.app.config_path();
-    let text = b"# test\nlog_level = 'warn'\n";
-    fixture.app.save(&digest(b""), text)?;
-    assert_eq!(fixture.app.raw()?, text);
-    assert!(fixture.app.save(&digest(b""), b"").is_err());
-    assert!(fixture.app.save(&digest(text), b"broken").is_err());
-    fixture.app.save(&digest(text), b"")?;
-    fixture.set("invalid");
-    fixture.app.save(&digest(b"invalid"), b"")?;
-    assert_eq!(fs::read(format!("{path}.bak"))?, text);
-    assert_eq!(fs::read(format!("{path}.invalid"))?, b"invalid");
+fn unsafe_or_ambiguous_service_files_block_reads() -> Result<()> {
+    let f = Fixture::ready();
+    let path = f.app.service_path(Tmpfs);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-    assert!(fixture.app.raw().is_err());
+    assert!(f.app.load().is_err());
     fs::remove_file(&path)?;
-    symlink(format!("{path}.bak"), &path)?;
-    assert!(fixture.app.raw().is_err());
+    symlink(&f.app.home, &path)?;
+    assert!(f.app.load().is_err());
+    fs::remove_file(path)?;
+    f.set(&f.app.defaults(Apfs)?);
+    fs::write(
+        f.app.service_path(Tmpfs),
+        f.app.service_xml(&f.app.defaults(Tmpfs)?)?,
+    )?;
+    assert!(f.app.raw_service().is_err());
     Ok(())
 }

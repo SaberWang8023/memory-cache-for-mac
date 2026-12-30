@@ -1,44 +1,60 @@
 use super::fixture::Fixture;
+use crate::{
+    disk::DiskKind::{Apfs, Tmpfs},
+    system::{atomic, uid},
+};
 use anyhow::Result;
-use std::{hint::black_box, time::Instant};
+use std::{fs, hint::black_box, time::Instant};
 
-// 在临时目录中使用真实文件系统。挂载、提权、索引和服务操作由测试替身处理。
+// 在临时目录中使用真实文件系统。磁盘和服务命令均走测试替身。
 #[test]
 #[ignore = "手动运行发布构建的性能对比"]
 fn isolated_timings() -> Result<()> {
     for action in [
-        "setup",
-        "setup-again",
+        "deploy",
+        "deploy-update",
         "_auto tmpfs",
         "_auto apfs",
         "start",
-        "validate",
+        "status",
     ] {
         let mut samples = Vec::new();
         for _ in 0..31 {
-            let setup = action.starts_with("setup");
-            let mut fixture = if setup {
-                Fixture::new()
+            let mut fixture = if action == "deploy" {
+                let fixture = Fixture::new();
+                fs::create_dir(&fixture.app.base)?;
+                atomic(
+                    &format!("{}/owner.uid", fixture.app.base),
+                    uid().to_string().as_bytes(),
+                    0o644,
+                )?;
+                fixture
             } else {
                 Fixture::ready()
             };
-            if action == "setup-again" {
-                fixture.app.install()?;
-            } else if !setup {
-                fixture.set(&fixture.app.template());
-                if action == "_auto apfs" {
-                    fixture.set("[tmpfs]\nenabled=false\n[apfs]\nenabled=true");
+            let mut config =
+                fixture
+                    .app
+                    .defaults(if action == "_auto apfs" { Apfs } else { Tmpfs })?;
+            match action {
+                "deploy" => {}
+                "deploy-update" => {
+                    atomic(&fixture.app.binary(), b"installed", 0o755)?;
+                    config.disk.auto_start = false;
+                }
+                "_auto apfs" => {
+                    fixture.set(&config);
                     fixture.app.admin = false;
-                } else if action == "start" {
+                }
+                "start" | "status" => {
                     fixture.run("start")?;
                 }
+                _ => {}
             }
             let start = Instant::now();
             match action {
-                "setup" | "setup-again" => fixture.app.install()?,
-                "validate" => {
-                    black_box(fixture.app.validate(&fixture.app.raw()?)?);
-                }
+                "deploy" => fixture.app.deploy(&config, true, true)?,
+                "deploy-update" => fixture.app.deploy(&config, false, false)?,
                 _ => {
                     black_box(fixture.run(action)?);
                 }
@@ -51,7 +67,7 @@ fn isolated_timings() -> Result<()> {
     Ok(())
 }
 
-// 模拟服务在 setup 释放独占锁前启动。单独测量释放后等到接手的时间。
+// 模拟服务在部署释放独占锁前启动。单独测量释放后等到接手的时间。
 #[test]
 #[ignore = "手动测量锁等待"]
 fn lock_handoff() -> Result<()> {

@@ -26,17 +26,14 @@ fn measure(binary: &str, args: &[&str], count: usize) -> Result<Duration> {
 
 // 只执行只读命令，包括从创建进程到退出的全部时间。并发项计整批完成时间。
 #[test]
-#[ignore = "需要已安装的 ramdisk 和 RAMDISK_BASELINE 指定的旧版程序"]
+#[ignore = "需要已安装的 ramdisk 和 RAMDISK_BASELINE 指定的兼容程序"]
 fn cli_timings() -> Result<()> {
     let baseline = env::var("RAMDISK_BASELINE")?;
     let binaries = [baseline.as_str(), env!("CARGO_BIN_EXE_ramdisk")];
     for (args, count) in [
         ("--version", 1),
         ("--help", 1),
-        ("validate", 1),
         ("status", 1),
-        ("status tmpfs", 1),
-        ("status apfs", 1),
         ("status", 2),
         ("status", 8),
         ("status", 16),
